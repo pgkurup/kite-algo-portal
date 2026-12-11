@@ -1,0 +1,71 @@
+Hide Code
+Download diagram SVG
+ASCII
+backend/
+├── main.py                  # FastAPI app, lifespan startup/shutdown, REST + WS routes
+├── config.py                # Paths (/app/data), trading mode (PAPER/LIVE), risk limits
+├── database.py              # SQLite connection, schema init (orders, positions, trades, events)
+├── auth_service.py          # Your existing headless TOTP/OTP login + session persistence
+├── instrument_master.py     # Daily NFO/NSE instruments CSV sync, option chain & token lookup
+├── market_data.py           # KiteTicker WebSocket manager, auto-reconnect, live tick cache
+├── oms.py                   # Order Management System (idempotency, state machine, Paper/Live router)
+├── reconciler.py            # Startup & periodic broker order/position sync vs local DB
+└── signals_scanner.py       # Your existing Nifty 100 SMA scanner
+Use code with caution.
+
+Step-by-Step Build Plan for Phase 1
+
+
+1. Database Layer (backend/database.py)
+
+Use SQLite (stored at /app/data/trading.db on your existing persistent Podman volume) with WAL mode enabled (PRAGMA journal_mode=WAL;) for concurrent reads/writes without extra containers.
+• orders table: client_order_id (UUID primary key for idempotency), broker_order_id, strategy_id, tradingsymbol, instrument_token, exchange, transaction_type, quantity, order_type, price, status (PENDING, OPEN, COMPLETE, REJECTED, CANCELLED), filled_qty, average_price, mode (PAPER / LIVE), created_at, updated_at.
+• positions table: tradingsymbol, instrument_token, exchange, strategy_id, mode, net_qty, avg_price, realized_pnl, unrealized_pnl, updated_at.
+• audit_events table: Logs every state transition, WebSocket disconnect, and reconciliation mismatch for post-trade debugging.
+
+2. Instrument Master (backend/instrument_master.py)
+
+• Daily Sync: Once per day after authentication (and on startup if stale), call kite.instruments("NFO") and kite.instruments("NSE"), saving them to /app/data/instruments.parquet or an indexed SQLite table instruments.
+• Fast Lookups:
+	• get_token(exchange, tradingsymbol) → returns instrument_token for WebSocket subscriptions.
+	• get_option_chain(underlying="NIFTY", expiry=...) → filters strikes, CE/PE, lot sizes, and tick sizes so your OMS validates lot-size multiples before sending any order.
+
+3. Market Data WebSocket (backend/market_data.py)
+
+• Single Shared KiteTicker Instance: Runs in a background thread managed by FastAPI's lifespan context manager once a valid access_token is loaded.
+• In-Memory Tick Store & Broadcast:
+	• Stores latest ltp, bid, ask, oi, and volume per instrument_token in a thread-safe dictionary (LATEST_TICKS).
+	• Exposes a FastAPI WebSocket endpoint (/ws/ticks) that streams live price updates directly to your React Dashboard.
+• Auto-Reconnect & Subscription Recovery: Tracks subscribed_tokens: set[int] so on any WebSocket drop/reconnect, on_connect automatically re-subscribes to every active instrument token.
+
+4. Order Management System (backend/oms.py)
+
+• Idempotent Order Placement (place_order):
+	• Requires a unique client_order_id on every order request; if the same client_order_id is submitted twice during a retry/timeout, OMS returns the existing order record instead of placing a duplicate trade.
+	• Validates lot size and basic sanity checks (e.g., max order quantity) before routing.
+• Dual Execution Mode (PAPER default vs. LIVE):
+	• Paper Mode: Simulates fills immediately at the live bid/ask (or ltp + configurable slippage) from LATEST_TICKS and updates the local positions table.
+	• Live Mode: Calls kite.place_order(...), stores broker_order_id, and listens to KiteTicker on_order_update postbacks to update order status and fills.
+
+5. Startup & Periodic Reconciliation (backend/reconciler.py)
+
+• On Server Startup & Every 60 Seconds:
+	• Fetches kite.orders() and kite.positions()["net"] from Zerodha.
+	• Compares broker state against local SQLite orders and positions.
+	• Updates any orders that filled while the server was offline and flags orphaned/unmanaged positions on the Dashboard with a warning banner.
+
+6. React Dashboard Tab (frontend/src/App.jsx)
+
+• System Health Bar: Shows live connection badges for Zerodha Session, Market Data WebSocket (Tick Heartbeat), Instrument Master Date, and Trading Mode (PAPER / LIVE).
+• Account & Portfolio Cards: Live Funds/Available Margin (kite.margins()), Open Positions table (updating live via /ws/ticks), Holdings, and Recent Orders log with reconciliation status.
+
+Recommended Build Order
+
+1. Part 1A (Foundation): config.py, database.py, auth_service.py (extracted cleanly from main.py), and instrument_master.py.
+2. Part 1B (Live Feed & OMS): market_data.py (KiteTicker + /ws/ticks), oms.py, and reconciler.py.
+3. Part 1C (Frontend Dashboard): Wire the Dashboard tab in frontend/src/App.jsx to /api/dashboard, /api/orders, and /ws/ticks.
+Would you like me to start writing the complete code for Part 1A (config.py, database.py, auth_service.py, and instrument_master.py) first, or would you like to confirm your primary instruments (e.g., NIFTY/BANKNIFTY options vs. NSE equities) and database preference (SQLite vs. PostgreSQL) before I generate the files?
+
+http://localhost:8000/api/callback
+
+4X5ZDY3FKLSWIC67NRXIKUCRJ3PX7EGH

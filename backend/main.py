@@ -1,19 +1,91 @@
-import json
-from pathlib import Path
-from urllib.parse import urlparse, parse_qs
-import pyotp
-import requests
-from fastapi import FastAPI, HTTPException
+import asyncio
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from kiteconnect import KiteConnect
+
+from config import FRONTEND_URL
+from database import init_db, log_audit_event, db_session
+from auth_service import (
+    save_credentials,
+    load_credentials,
+    save_session,
+    load_session,
+    clear_session,
+    get_kite_client,
+    perform_headless_kite_login,
+)
+from instrument_master import (
+    sync_instruments,
+    get_instrument_sync_status,
+    search_instruments,
+    get_option_expiries,
+    get_option_chain,
+    lookup_instrument,
+)
+from market_data import market_data
+from oms import (
+    OrderRequest,
+    place_order,
+    list_orders,
+    list_positions,
+    get_trading_mode,
+    set_trading_mode,
+    handle_broker_order_update,
+)
+from reconciler import reconcile_broker_state, periodic_reconciler_loop
 from signals_scanner import scan_nifty100_crossovers
 
 
-app = FastAPI(title="Kite Connect Portal API")
 
-FRONTEND_URL = "http://localhost:5173"
+def _boot_live_services():
+    """Starts KiteTicker and syncs instruments/reconciler when a valid session exists."""
+    session = load_session()
+    if not session:
+        return
+    kite = get_kite_client()
+    sync_instruments(kite, force=False)
+
+    default_tokens = []
+    for sym in ("NIFTY 50", "NIFTY BANK"):
+        inst = lookup_instrument("NSE", sym)
+        if inst:
+            default_tokens.append(int(inst["instrument_token"]))
+
+    market_data.set_order_update_callback(handle_broker_order_update)
+    market_data.start(
+        api_key=session["api_key"],
+        access_token=session["access_token"],
+        default_tokens=default_tokens,
+    )
+    try:
+        reconcile_broker_state()
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    market_data.set_event_loop(asyncio.get_running_loop())
+    log_audit_event("SYSTEM_STARTUP", "FastAPI server started and SQLite initialized.")
+
+    try:
+        await asyncio.to_thread(_boot_live_services)
+    except Exception:
+        pass
+
+    reconcile_task = asyncio.create_task(periodic_reconciler_loop(60))
+    yield
+    reconcile_task.cancel()
+    market_data.stop()
+    log_audit_event("SYSTEM_SHUTDOWN", "FastAPI server shutting down.")
+
+
+
+app = FastAPI(title="Kite Connect Algo Trading Portal", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -23,11 +95,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-DATA_DIR = Path("/app/data")
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-SESSION_FILE = DATA_DIR / "session.json"
-CREDS_FILE = DATA_DIR / "credentials.json"
-
 
 class AutoLoginRequest(BaseModel):
     api_key: str | None = None
@@ -35,164 +102,19 @@ class AutoLoginRequest(BaseModel):
     user_id: str | None = None
     password: str | None = None
     totp_secret: str | None = None
-    otp_code: str | None = None  # <-- ADD THIS LINE
-
+    otp_code: str | None = None
 
 
 class BrowserCredsRequest(BaseModel):
     api_key: str | None = None
     api_secret: str | None = None
 
-
-def save_credentials(updates: dict):
-    existing = load_credentials()
-    for k, v in updates.items():
-        if v and str(v).strip():
-            existing[k] = str(v).strip()
-    CREDS_FILE.write_text(json.dumps(existing, indent=2))
+class TradingModeRequest(BaseModel):
+    mode: str
 
 
-def load_credentials() -> dict:
-    if not CREDS_FILE.exists():
-        return {}
-    try:
-        return json.loads(CREDS_FILE.read_text())
-    except Exception:
-        return {}
-
-
-def save_session(api_key: str, access_token: str):
-    SESSION_FILE.write_text(
-        json.dumps({"api_key": api_key, "access_token": access_token}, indent=2)
-    )
-
-
-def load_session():
-    if not SESSION_FILE.exists():
-        return None
-    try:
-        return json.loads(SESSION_FILE.read_text())
-    except Exception:
-        return None
-
-
-def get_kite_client() -> KiteConnect:
-    session = load_session()
-    if not session or not session.get("api_key") or not session.get("access_token"):
-        raise HTTPException(status_code=401, detail="No active session found.")
-    kite = KiteConnect(api_key=session["api_key"])
-    kite.set_access_token(session["access_token"])
-    return kite
-
-
-def perform_headless_kite_login(
-    api_key: str,
-    api_secret: str,
-    user_id: str,
-    password: str,
-    totp_secret: str = "",
-    otp_code: str = "",
-) -> str:
-    """Performs browserless Zerodha login using either a TOTP secret key or a 6-digit OTP."""
-    host = "kite." + "zerodha.com"
-    connect_login_url = f"https://{host}/connect/login"
-    api_login_url = f"https://{host}/api/login"
-    api_twofa_url = f"https://{host}/api/twofa"
-
-    clean_user_id = user_id.strip().upper()
-
-    http = requests.Session()
-    http.headers.update(
-        {
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "Accept": "application/json, text/plain, */*",
-            "Origin": f"https://{host}",
-            "Referer": f"{connect_login_url}?v=3&api_key={api_key}",
-            "X-Kite-Version": "3",
-        }
-    )
-
-    # 1. Initialize Kite Connect login session cookies & capture sess_id
-    login_page = http.get(
-        f"{connect_login_url}?v=3&api_key={api_key}",
-        allow_redirects=True,
-    )
-    sess_id = parse_qs(urlparse(login_page.url).query).get("sess_id", [None])[0]
-    if sess_id:
-        http.headers.update({"Referer": login_page.url})
-
-    # 2. Submit User ID and Password
-    res_login = http.post(
-        api_login_url,
-        data={
-            "user_id": clean_user_id,
-            "password": password,
-            "source": "web",
-        },
-    ).json()
-
-    if res_login.get("status") != "success":
-        raise ValueError(res_login.get("message", "User ID or Password rejected."))
-
-    request_id = res_login["data"]["request_id"]
-
-    # 3. Use manual 6-digit OTP if provided, otherwise generate from TOTP secret
-    clean_otp = otp_code.strip()
-    if clean_otp:
-        if not (clean_otp.isdigit() and len(clean_otp) == 6):
-            raise ValueError("Manual OTP must be a 6-digit number.")
-        twofa_code = clean_otp
-    elif totp_secret.strip():
-        twofa_code = pyotp.TOTP(totp_secret.replace(" ", "").upper()).now()
-    else:
-        raise ValueError("Provide either a 6-digit OTP or a TOTP Secret Key.")
-
-    res_twofa = http.post(
-        api_twofa_url,
-        data={
-            "user_id": clean_user_id,
-            "request_id": request_id,
-            "twofa_value": twofa_code,
-            "twofa_type": "totp",
-        },
-    ).json()
-
-    if res_twofa.get("status") != "success":
-        raise ValueError(res_twofa.get("message", "TOTP 2FA verification failed."))
-
-    # 4. Trigger OAuth redirect without following it to intercept request_token
-    # 4. Follow Zerodha's internal redirects until request_token appears in Location
-    next_url = f"{connect_login_url}?v=3&api_key={api_key}"
-    if sess_id:
-        next_url += f"&sess_id={sess_id}"
-
-    request_token = None
-    for _ in range(5):
-        redirect_res = http.get(next_url, allow_redirects=False)
-        location = redirect_res.headers.get("Location", "")
-        if not location:
-            break
-        if location.startswith("/"):
-            location = f"https://{host}{location}"
-
-        parsed_loc = urlparse(location)
-        request_token = parse_qs(parsed_loc.query).get("request_token", [None])[0]
-        if request_token:
-            break
-        next_url = location
-
-    if not request_token:
-        raise ValueError(
-            f"Could not extract request_token. Last redirect Location: '{location}' (status {redirect_res.status_code})"
-        )
-
-    # 5. Exchange request_token for access_token via official SDK
-    kite = KiteConnect(api_key=api_key)
-    session_data = kite.generate_session(request_token, api_secret=api_secret)
-    return session_data["access_token"]
-
-
-
+class SubscribeRequest(BaseModel):
+    tokens: list[int]
 
 
 @app.get("/api/session")
@@ -203,6 +125,7 @@ def check_session():
         creds.get(k) for k in ("api_key", "api_secret", "user_id", "password")
     )
     has_auto_creds = has_login_creds and bool(creds.get("totp_secret"))
+    inst_status = get_instrument_sync_status()
 
     try:
         kite = get_kite_client()
@@ -214,6 +137,9 @@ def check_session():
             "has_login_creds": has_login_creds,
             "has_auto_creds": has_auto_creds,
             "api_key": creds.get("api_key", ""),
+            "trading_mode": get_trading_mode(),
+            "instruments": inst_status,
+            "websocket": market_data.status(),
         }
     except Exception:
         return {
@@ -223,9 +149,10 @@ def check_session():
             "has_auto_creds": has_auto_creds,
             "api_key": creds.get("api_key", ""),
             "user_id": creds.get("user_id", ""),
+            "trading_mode": get_trading_mode(),
+            "instruments": inst_status,
+            "websocket": market_data.status(),
         }
-
-
 
 
 @app.post("/api/auto-login")
@@ -234,7 +161,7 @@ def auto_login(payload: AutoLoginRequest):
     api_key = (payload.api_key or saved.get("api_key") or "").strip()
     api_secret = (payload.api_secret or saved.get("api_secret") or "").strip()
     user_id = (payload.user_id or saved.get("user_id") or "").strip().upper()
-    password = (payload.password or saved.get("password") or "").strip()
+    password = payload.password if payload.password else saved.get("password", "")
     totp_secret = (payload.totp_secret or saved.get("totp_secret") or "").strip()
     otp_code = (payload.otp_code or "").strip()
 
@@ -269,14 +196,22 @@ def auto_login(payload: AutoLoginRequest):
             }
         )
         save_session(api_key, access_token)
-        return {"status": "success", "message": "Headless authentication successful"}
+        _boot_live_services()
+
+        return {
+            "status": "success",
+            "message": "Headless authentication successful",
+            "instruments": get_instrument_sync_status(),
+            "websocket": market_data.status(),
+        }
+
     except Exception as e:
+        log_audit_event("AUTH_ERROR", f"Headless login failed: {str(e)}", severity="ERROR")
         raise HTTPException(status_code=400, detail=f"Auto-Login Failed: {str(e)}")
 
 
 @app.post("/api/login-url")
 def prepare_browser_login(payload: BrowserCredsRequest):
-    """Mode 2 (Step A): Saves API Key/Secret if provided and returns official Zerodha login URL."""
     saved = load_credentials()
     api_key = (payload.api_key or saved.get("api_key") or "").strip()
     api_secret = (payload.api_secret or saved.get("api_secret") or "").strip()
@@ -293,7 +228,6 @@ def prepare_browser_login(payload: BrowserCredsRequest):
 
 @app.get("/api/callback")
 def kite_callback(request_token: str | None = None, status: str | None = None):
-    """Mode 2 (Step B): Official OAuth redirect receiver from Zerodha."""
     if status != "success" or not request_token:
         return RedirectResponse(url=f"{FRONTEND_URL}?error=login_failed")
 
@@ -308,6 +242,7 @@ def kite_callback(request_token: str | None = None, status: str | None = None):
         kite = KiteConnect(api_key=api_key)
         data = kite.generate_session(request_token, api_secret=api_secret)
         save_session(api_key, data["access_token"])
+        _boot_live_services()
         return RedirectResponse(url=FRONTEND_URL)
     except Exception:
         return RedirectResponse(url=f"{FRONTEND_URL}?error=token_exchange_failed")
@@ -329,12 +264,144 @@ def get_profile():
     except Exception as e:
         raise HTTPException(status_code=401, detail=f"Session expired or invalid: {str(e)}")
 
-
 @app.post("/api/logout")
 def logout():
-    if SESSION_FILE.exists():
-        SESSION_FILE.unlink()
+    market_data.stop()
+    clear_session()
+    log_audit_event("AUTH_LOGOUT", "User reset active session.")
     return {"status": "logged_out"}
+
+
+# --- Market Data WebSocket & Subscriptions ---
+
+@app.websocket("/ws/ticks")
+async def websocket_ticks(ws: WebSocket):
+    await market_data.register_client(ws)
+    try:
+        while True:
+            raw = await ws.receive_text()
+            if raw == "ping":
+                await ws.send_text("pong")
+    except WebSocketDisconnect:
+        market_data.unregister_client(ws)
+    except Exception:
+        market_data.unregister_client(ws)
+
+
+@app.get("/api/market/status")
+def market_status():
+    return market_data.status()
+
+
+@app.post("/api/market/subscribe")
+def market_subscribe(payload: SubscribeRequest):
+    market_data.subscribe(payload.tokens)
+    return market_data.status()
+
+
+# --- OMS, Mode, Positions & Reconciliation ---
+
+@app.get("/api/system/mode")
+def api_get_mode():
+    return {"trading_mode": get_trading_mode()}
+
+
+@app.post("/api/system/mode")
+def api_set_mode(payload: TradingModeRequest):
+    try:
+        mode = set_trading_mode(payload.mode)
+        return {"trading_mode": mode}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/orders")
+def api_place_order(payload: OrderRequest):
+    try:
+        return place_order(payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Order execution failed: {str(e)}")
+
+
+@app.get("/api/orders")
+def api_list_orders(mode: str | None = None, limit: int = 50):
+    return {"orders": list_orders(mode=mode, limit=limit)}
+
+
+@app.get("/api/positions")
+def api_list_positions(mode: str | None = None):
+    return {"positions": list_positions(mode=mode)}
+
+
+@app.post("/api/reconcile")
+def api_reconcile():
+    try:
+        return reconcile_broker_state()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Reconciliation failed: {str(e)}")
+
+
+@app.get("/api/dashboard")
+def api_dashboard():
+    kite = get_kite_client()
+    margins = kite.margins()
+    equity_margin = margins.get("equity", {})
+    mode = get_trading_mode()
+
+    with db_session() as conn:
+        events = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM audit_events ORDER BY id DESC LIMIT 15"
+            ).fetchall()
+        ]
+
+    return {
+        "trading_mode": mode,
+        "websocket": market_data.status(),
+        "instruments": get_instrument_sync_status(),
+        "margins": {
+            "available_cash": equity_margin.get("available", {}).get("cash", 0.0),
+            "live_balance": equity_margin.get("available", {}).get("live_balance", 0.0),
+            "utilised_debits": equity_margin.get("utilised", {}).get("debits", 0.0),
+            "net": equity_margin.get("net", 0.0),
+        },
+        "positions": list_positions(mode=mode),
+        "orders": list_orders(mode=mode, limit=25),
+        "audit_events": events,
+    }
+
+
+# --- Instrument Master Endpoints ---
+
+@app.get("/api/instruments/status")
+def instrument_status():
+    return get_instrument_sync_status()
+
+
+@app.post("/api/instruments/sync")
+def trigger_instrument_sync(force: bool = True):
+    kite = get_kite_client()
+    return sync_instruments(kite, force=force)
+
+
+@app.get("/api/instruments/search")
+def api_search_instruments(q: str, exchange: str | None = None, limit: int = 25):
+    return {"results": search_instruments(q, exchange=exchange, limit=limit)}
+
+
+@app.get("/api/instruments/option-chain")
+def api_option_chain(underlying: str = "NIFTY", expiry: str | None = None):
+    expiries = get_option_expiries(underlying)
+    chain = get_option_chain(underlying, expiry=expiry)
+    return {"underlying": underlying.upper(), "expiries": expiries, "chain": chain}
+
 
 @app.get("/api/signals")
 def get_sma_signals(
@@ -343,7 +410,6 @@ def get_sma_signals(
     lookback_days: int = 15,
     max_stocks: int = 100,
 ):
-    """Scans Nifty 100 constituents for SMA crossovers ranked by most recent date."""
     try:
         kite = get_kite_client()
         return scan_nifty100_crossovers(

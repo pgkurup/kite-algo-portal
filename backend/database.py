@@ -1,0 +1,132 @@
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from config import DB_PATH
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def get_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_PATH), timeout=30.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+@contextmanager
+def db_session():
+    conn = get_connection()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db():
+    """Creates all Phase 1 core tables and indexes if they do not exist."""
+    with db_session() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS system_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS instruments (
+                instrument_token INTEGER PRIMARY KEY,
+                exchange_token INTEGER,
+                tradingsymbol TEXT NOT NULL,
+                name TEXT,
+                last_price REAL DEFAULT 0.0,
+                expiry TEXT,
+                strike REAL DEFAULT 0.0,
+                tick_size REAL DEFAULT 0.05,
+                lot_size INTEGER DEFAULT 1,
+                instrument_type TEXT,
+                segment TEXT,
+                exchange TEXT NOT NULL,
+                synced_date TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_instruments_symbol
+                ON instruments (exchange, tradingsymbol);
+
+            CREATE INDEX IF NOT EXISTS idx_instruments_name_expiry
+                ON instruments (exchange, name, expiry, instrument_type);
+
+            CREATE TABLE IF NOT EXISTS orders (
+                client_order_id TEXT PRIMARY KEY,
+                broker_order_id TEXT,
+                strategy_id TEXT NOT NULL DEFAULT 'MANUAL',
+                mode TEXT NOT NULL DEFAULT 'PAPER',
+                exchange TEXT NOT NULL,
+                tradingsymbol TEXT NOT NULL,
+                instrument_token INTEGER NOT NULL,
+                transaction_type TEXT NOT NULL,
+                order_type TEXT NOT NULL DEFAULT 'MARKET',
+                product TEXT NOT NULL DEFAULT 'MIS',
+                quantity INTEGER NOT NULL,
+                price REAL DEFAULT 0.0,
+                trigger_price REAL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                filled_qty INTEGER NOT NULL DEFAULT 0,
+                average_price REAL NOT NULL DEFAULT 0.0,
+                status_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_orders_broker_id
+                ON orders (broker_order_id);
+
+            CREATE INDEX IF NOT EXISTS idx_orders_status
+                ON orders (mode, status);
+
+            CREATE TABLE IF NOT EXISTS positions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mode TEXT NOT NULL DEFAULT 'PAPER',
+                strategy_id TEXT NOT NULL DEFAULT 'MANUAL',
+                exchange TEXT NOT NULL,
+                tradingsymbol TEXT NOT NULL,
+                instrument_token INTEGER NOT NULL,
+                product TEXT NOT NULL DEFAULT 'MIS',
+                net_qty INTEGER NOT NULL DEFAULT 0,
+                avg_price REAL NOT NULL DEFAULT 0.0,
+                realized_pnl REAL NOT NULL DEFAULT 0.0,
+                unrealized_pnl REAL NOT NULL DEFAULT 0.0,
+                updated_at TEXT NOT NULL,
+                UNIQUE(mode, strategy_id, exchange, tradingsymbol, product)
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'INFO',
+                message TEXT NOT NULL,
+                metadata_json TEXT,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
+
+def log_audit_event(
+    event_type: str, message: str, severity: str = "INFO", metadata_json: str | None = None
+):
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO audit_events (event_type, severity, message, metadata_json, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (event_type, severity, message, metadata_json, utc_now()),
+        )

@@ -1,0 +1,145 @@
+import asyncio
+from database import db_session, log_audit_event, utc_now
+from auth_service import get_kite_client
+from market_data import market_data
+from oms import _apply_fill_to_position
+
+
+def reconcile_broker_state() -> dict:
+    """Reconciles LIVE orders and positions in SQLite with Zerodha's REST API."""
+    kite = get_kite_client()
+    broker_orders = kite.orders()
+    broker_net_positions = kite.positions().get("net", [])
+
+    updated_orders = 0
+    untracked_orders = 0
+    position_mismatches = []
+    tokens_to_subscribe = set()
+
+    broker_order_map = {str(o["order_id"]): o for o in broker_orders}
+
+    with db_session() as conn:
+        # 1. Reconcile LIVE orders stored locally
+        local_orders = conn.execute(
+            """
+            SELECT * FROM orders
+            WHERE mode = 'LIVE' AND broker_order_id IS NOT NULL
+              AND status IN ('PENDING', 'OPEN', 'TRIGGER PENDING', 'VALIDATION PENDING')
+            """
+        ).fetchall()
+
+        for row in local_orders:
+            b_id = str(row["broker_order_id"])
+            b_ord = broker_order_map.get(b_id)
+            if not b_ord:
+                continue
+
+            b_status = str(b_ord.get("status") or "").upper()
+            b_filled = int(b_ord.get("filled_quantity") or 0)
+            b_avg = float(b_ord.get("average_price") or 0.0)
+            b_msg = str(b_ord.get("status_message") or "")
+            delta_filled = max(0, b_filled - int(row["filled_qty"]))
+
+            if b_status != row["status"] or delta_filled > 0:
+                conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = ?, filled_qty = ?, average_price = ?, status_message = ?, updated_at = ?
+                    WHERE client_order_id = ?
+                    """,
+                    (b_status, b_filled, b_avg, b_msg, utc_now(), row["client_order_id"]),
+                )
+                updated_orders += 1
+
+                if delta_filled > 0 and b_avg > 0:
+                    _apply_fill_to_position(
+                        conn=conn,
+                        mode="LIVE",
+                        strategy_id=row["strategy_id"],
+                        exchange=row["exchange"],
+                        tradingsymbol=row["tradingsymbol"],
+                        instrument_token=int(row["instrument_token"]),
+                        product=row["product"],
+                        transaction_type=row["transaction_type"],
+                        fill_qty=delta_filled,
+                        fill_price=b_avg,
+                    )
+
+        # 2. Check for external/manual orders on Zerodha not initiated by this OMS
+        known_broker_ids = {
+            r["broker_order_id"]
+            for r in conn.execute(
+                "SELECT broker_order_id FROM orders WHERE mode = 'LIVE' AND broker_order_id IS NOT NULL"
+            ).fetchall()
+        }
+        for b_id in broker_order_map:
+            if b_id not in known_broker_ids:
+                untracked_orders += 1
+
+        # 3. Compare net broker positions vs local LIVE positions
+        local_pos_rows = conn.execute(
+            """
+            SELECT exchange, tradingsymbol, product, SUM(net_qty) AS total_qty
+            FROM positions
+            WHERE mode = 'LIVE'
+            GROUP BY exchange, tradingsymbol, product
+            """
+        ).fetchall()
+        local_pos_map = {
+            (r["exchange"], r["tradingsymbol"], r["product"]): int(r["total_qty"] or 0)
+            for r in local_pos_rows
+        }
+
+        # Also collect active PAPER position tokens for live tick subscription
+        paper_tokens = conn.execute(
+            "SELECT DISTINCT instrument_token FROM positions WHERE mode = 'PAPER' AND net_qty != 0"
+        ).fetchall()
+        for pt in paper_tokens:
+            tokens_to_subscribe.add(int(pt["instrument_token"]))
+
+    for bp in broker_net_positions:
+        key = (bp["exchange"], bp["tradingsymbol"], bp["product"])
+        broker_qty = int(bp.get("quantity") or 0)
+        local_qty = local_pos_map.get(key, 0)
+        if broker_qty != 0:
+            tokens_to_subscribe.add(int(bp["instrument_token"]))
+        if broker_qty != local_qty:
+            position_mismatches.append(
+                {
+                    "exchange": bp["exchange"],
+                    "tradingsymbol": bp["tradingsymbol"],
+                    "product": bp["product"],
+                    "broker_qty": broker_qty,
+                    "local_qty": local_qty,
+                }
+            )
+
+    if tokens_to_subscribe:
+        market_data.subscribe(list(tokens_to_subscribe))
+
+    summary = {
+        "reconciled_at": utc_now(),
+        "updated_orders": updated_orders,
+        "untracked_broker_orders": untracked_orders,
+        "position_mismatches": position_mismatches,
+        "is_clean": len(position_mismatches) == 0 and untracked_orders == 0,
+    }
+
+    if not summary["is_clean"]:
+        log_audit_event(
+            "RECONCILE_MISMATCH",
+            f"Reconciliation flagged {len(position_mismatches)} position mismatch(es) and {untracked_orders} external order(s).",
+            severity="WARN",
+        )
+    return summary
+
+
+async def periodic_reconciler_loop(interval_seconds: int = 60):
+    """Background asyncio task that reconciles broker state every 60 seconds."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await asyncio.to_thread(reconcile_broker_state)
+        except Exception:
+            # Session might be logged out or market closed; retry on next tick
+            pass

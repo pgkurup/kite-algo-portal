@@ -1,0 +1,373 @@
+import uuid
+from pydantic import BaseModel, Field
+from config import DEFAULT_TRADING_MODE
+from database import db_session, log_audit_event, utc_now
+from auth_service import get_kite_client
+from instrument_master import lookup_instrument
+from market_data import market_data
+
+
+class OrderRequest(BaseModel):
+    client_order_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    strategy_id: str = "MANUAL"
+    exchange: str
+    tradingsymbol: str
+    transaction_type: str  # BUY | SELL
+    quantity: int
+    order_type: str = "MARKET"  # MARKET | LIMIT | SL | SL-M
+    product: str = "MIS"  # MIS | NRML | CNC
+    price: float = 0.0
+    trigger_price: float = 0.0
+    mode: str | None = None  # Defaults to active trading mode
+
+
+def get_trading_mode() -> str:
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT value FROM system_state WHERE key = 'trading_mode'"
+        ).fetchone()
+    return row["value"] if row else DEFAULT_TRADING_MODE
+
+
+def set_trading_mode(mode: str) -> str:
+    clean = mode.strip().upper()
+    if clean not in ("PAPER", "LIVE"):
+        raise ValueError("Trading mode must be PAPER or LIVE.")
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO system_state (key, value, updated_at)
+            VALUES ('trading_mode', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            (clean, utc_now()),
+        )
+    log_audit_event("MODE_CHANGE", f"Trading mode switched to {clean}.", severity="WARN")
+    return clean
+
+
+def _apply_fill_to_position(
+    conn,
+    mode: str,
+    strategy_id: str,
+    exchange: str,
+    tradingsymbol: str,
+    instrument_token: int,
+    product: str,
+    transaction_type: str,
+    fill_qty: int,
+    fill_price: float,
+):
+    """Updates net_qty, weighted avg_price, and realized_pnl on fill."""
+    signed_qty = fill_qty if transaction_type == "BUY" else -fill_qty
+    now = utc_now()
+
+    row = conn.execute(
+        """
+        SELECT * FROM positions
+        WHERE mode = ? AND strategy_id = ? AND exchange = ? AND tradingsymbol = ? AND product = ?
+        """,
+        (mode, strategy_id, exchange, tradingsymbol, product),
+    ).fetchone()
+
+    if not row:
+        conn.execute(
+            """
+            INSERT INTO positions (
+                mode, strategy_id, exchange, tradingsymbol, instrument_token,
+                product, net_qty, avg_price, realized_pnl, unrealized_pnl, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, ?)
+            """,
+            (
+                mode,
+                strategy_id,
+                exchange,
+                tradingsymbol,
+                instrument_token,
+                product,
+                signed_qty,
+                fill_price,
+                now,
+            ),
+        )
+        return
+
+    old_qty = int(row["net_qty"])
+    old_avg = float(row["avg_price"])
+    realized = float(row["realized_pnl"])
+    new_qty = old_qty + signed_qty
+
+    if old_qty == 0 or (old_qty > 0 and signed_qty > 0) or (old_qty < 0 and signed_qty < 0):
+        # Adding to existing direction
+        total_cost = abs(old_qty) * old_avg + abs(signed_qty) * fill_price
+        new_avg = total_cost / abs(new_qty) if new_qty != 0 else 0.0
+    else:
+        # Reducing or flipping position
+        closed_qty = min(abs(old_qty), abs(signed_qty))
+        pnl_per_unit = (fill_price - old_avg) if old_qty > 0 else (old_avg - fill_price)
+        realized += closed_qty * pnl_per_unit
+        if new_qty == 0:
+            new_avg = 0.0
+        elif (old_qty > 0 and new_qty < 0) or (old_qty < 0 and new_qty > 0):
+            new_avg = fill_price
+        else:
+            new_avg = old_avg
+
+    conn.execute(
+        """
+        UPDATE positions
+        SET net_qty = ?, avg_price = ?, realized_pnl = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (new_qty, new_avg, realized, now, row["id"]),
+    )
+
+
+def place_order(req: OrderRequest) -> dict:
+    """Idempotently validates, persists, and routes an order in PAPER or LIVE mode."""
+    with db_session() as conn:
+        existing = conn.execute(
+            "SELECT * FROM orders WHERE client_order_id = ?",
+            (req.client_order_id,),
+        ).fetchone()
+        if existing:
+            return {**dict(existing), "idempotent_replay": True}
+
+    exchange = req.exchange.strip().upper()
+    symbol = req.tradingsymbol.strip().upper()
+    tx_type = req.transaction_type.strip().upper()
+    order_type = req.order_type.strip().upper()
+    product = req.product.strip().upper()
+    mode = (req.mode or get_trading_mode()).strip().upper()
+
+    if tx_type not in ("BUY", "SELL"):
+        raise ValueError("transaction_type must be BUY or SELL.")
+    if req.quantity <= 0:
+        raise ValueError("quantity must be greater than zero.")
+
+    inst = lookup_instrument(exchange, symbol)
+    if not inst:
+        raise ValueError(f"Instrument {exchange}:{symbol} not found in instrument master.")
+
+    lot_size = int(inst["lot_size"] or 1)
+    if req.quantity % lot_size != 0:
+        raise ValueError(
+            f"Quantity {req.quantity} for {symbol} must be a multiple of lot size {lot_size}."
+        )
+
+    token = int(inst["instrument_token"])
+    market_data.subscribe([token])
+    now = utc_now()
+
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO orders (
+                client_order_id, strategy_id, mode, exchange, tradingsymbol,
+                instrument_token, transaction_type, order_type, product,
+                quantity, price, trigger_price, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+            """,
+            (
+                req.client_order_id,
+                req.strategy_id,
+                mode,
+                exchange,
+                symbol,
+                token,
+                tx_type,
+                order_type,
+                product,
+                req.quantity,
+                req.price,
+                req.trigger_price,
+                now,
+                now,
+            ),
+        )
+
+    # Execute in PAPER or LIVE mode
+    if mode == "PAPER":
+        tick = market_data.get_tick(token)
+        if not tick:
+            # Fallback to Kite quote REST call if tick hasn't arrived yet
+            kite = get_kite_client()
+            q = kite.quote([f"{exchange}:{symbol}"]).get(f"{exchange}:{symbol}", {})
+            ltp = float(q.get("last_price") or req.price or inst["last_price"] or 0.0)
+            fill_price = ltp
+        else:
+            fill_price = tick["ask"] if tx_type == "BUY" else tick["bid"]
+            if fill_price <= 0:
+                fill_price = tick["ltp"]
+
+        if fill_price <= 0:
+            raise ValueError(f"Unable to determine paper fill price for {exchange}:{symbol}.")
+
+        broker_id = f"PAPER-{uuid.uuid4().hex[:10].upper()}"
+        with db_session() as conn:
+            conn.execute(
+                """
+                UPDATE orders
+                SET broker_order_id = ?, status = 'COMPLETE', filled_qty = ?,
+                    average_price = ?, status_message = 'Paper simulated fill', updated_at = ?
+                WHERE client_order_id = ?
+                """,
+                (broker_id, req.quantity, fill_price, utc_now(), req.client_order_id),
+            )
+            _apply_fill_to_position(
+                conn=conn,
+                mode="PAPER",
+                strategy_id=req.strategy_id,
+                exchange=exchange,
+                tradingsymbol=symbol,
+                instrument_token=token,
+                product=product,
+                transaction_type=tx_type,
+                fill_qty=req.quantity,
+                fill_price=fill_price,
+            )
+            row = conn.execute(
+                "SELECT * FROM orders WHERE client_order_id = ?", (req.client_order_id,)
+            ).fetchone()
+
+        log_audit_event(
+            "ORDER_PAPER_FILL",
+            f"PAPER {tx_type} {req.quantity} {symbol} @ {fill_price:.2f}",
+        )
+        return dict(row)
+
+    # LIVE execution via Kite Connect
+    try:
+        kite = get_kite_client()
+        broker_order_id = kite.place_order(
+            variety=kite.VARIETY_REGULAR,
+            exchange=exchange,
+            tradingsymbol=symbol,
+            transaction_type=tx_type,
+            quantity=req.quantity,
+            product=product,
+            order_type=order_type,
+            price=req.price if order_type in ("LIMIT", "SL") else None,
+            trigger_price=req.trigger_price if order_type in ("SL", "SL-M") else None,
+            tag=req.strategy_id[:20],
+        )
+        with db_session() as conn:
+            conn.execute(
+                """
+                UPDATE orders
+                SET broker_order_id = ?, status = 'OPEN', updated_at = ?
+                WHERE client_order_id = ?
+                """,
+                (str(broker_order_id), utc_now(), req.client_order_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM orders WHERE client_order_id = ?", (req.client_order_id,)
+            ).fetchone()
+
+        log_audit_event(
+            "ORDER_LIVE_SENT",
+            f"LIVE {tx_type} {req.quantity} {symbol} -> broker_order_id={broker_order_id}",
+            severity="WARN",
+        )
+        return dict(row)
+    except Exception as exc:
+        with db_session() as conn:
+            conn.execute(
+                """
+                UPDATE orders
+                SET status = 'REJECTED', status_message = ?, updated_at = ?
+                WHERE client_order_id = ?
+                """,
+                (str(exc), utc_now(), req.client_order_id),
+            )
+        log_audit_event("ORDER_REJECTED", f"LIVE order failed: {exc}", severity="ERROR")
+        raise
+
+
+def handle_broker_order_update(data: dict):
+    """Processes KiteTicker on_order_update postbacks for LIVE orders."""
+    broker_id = str(data.get("order_id") or "")
+    if not broker_id:
+        return
+
+    new_status = str(data.get("status") or "").upper()
+    filled_qty = int(data.get("filled_quantity") or 0)
+    avg_price = float(data.get("average_price") or 0.0)
+    status_msg = str(data.get("status_message") or "")
+
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT * FROM orders WHERE broker_order_id = ?", (broker_id,)
+        ).fetchone()
+        if not row:
+            return
+
+        prev_filled = int(row["filled_qty"])
+        delta_filled = max(0, filled_qty - prev_filled)
+
+        conn.execute(
+            """
+            UPDATE orders
+            SET status = ?, filled_qty = ?, average_price = ?, status_message = ?, updated_at = ?
+            WHERE broker_order_id = ?
+            """,
+            (new_status, filled_qty, avg_price, status_msg, utc_now(), broker_id),
+        )
+
+        if delta_filled > 0 and avg_price > 0:
+            _apply_fill_to_position(
+                conn=conn,
+                mode=row["mode"],
+                strategy_id=row["strategy_id"],
+                exchange=row["exchange"],
+                tradingsymbol=row["tradingsymbol"],
+                instrument_token=int(row["instrument_token"]),
+                product=row["product"],
+                transaction_type=row["transaction_type"],
+                fill_qty=delta_filled,
+                fill_price=avg_price,
+            )
+
+
+def list_orders(mode: str | None = None, limit: int = 50) -> list[dict]:
+    active_mode = (mode or get_trading_mode()).upper()
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM orders
+            WHERE mode = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (active_mode, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_positions(mode: str | None = None) -> list[dict]:
+    active_mode = (mode or get_trading_mode()).upper()
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM positions
+            WHERE mode = ?
+            ORDER BY updated_at DESC
+            """,
+            (active_mode,),
+        ).fetchall()
+
+    enriched = []
+    for r in rows:
+        item = dict(r)
+        tick = market_data.get_tick(int(item["instrument_token"]))
+        ltp = tick["ltp"] if tick else float(item["avg_price"])
+        net_qty = int(item["net_qty"])
+        avg_price = float(item["avg_price"])
+        unrealized = (ltp - avg_price) * net_qty if net_qty != 0 else 0.0
+        item["ltp"] = round(ltp, 2)
+        item["unrealized_pnl"] = round(unrealized, 2)
+        item["total_pnl"] = round(float(item["realized_pnl"]) + unrealized, 2)
+        enriched.append(item)
+    return enriched
