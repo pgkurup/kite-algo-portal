@@ -1,0 +1,24 @@
+services:
+  backend:
+    build: ./backend
+    container_name: kite-backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app:Z
+    environment:
+      - TZ=Asia/Kolkata
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+  frontend:
+    build: ./frontend
+    container_name: kite-frontend
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app:Z
+      - /app/node_modules
+    environment:
+      - TZ=Asia/Kolkata
+    depends_on:
+      - backend

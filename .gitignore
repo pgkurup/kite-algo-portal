@@ -1,0 +1,15 @@
+# Zerodha Kite credentials & active session tokens
+**/data/
+data/
+credentials.json
+session.json
+.env
+
+# Python & Node build/cache artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+dist/
+.directory
