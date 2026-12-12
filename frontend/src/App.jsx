@@ -4,6 +4,7 @@ import DashboardTab from './DashboardTab.jsx';
 import StrategiesTab from './StrategiesTab.jsx';
 import AutoHedgerTab from './AutoHedgerTab.jsx';
 import BacktestRecoveryTab from './BacktestRecoveryTab.jsx';
+import OpsControlTab from './OpsControlTab.jsx';
 
 
 
@@ -311,6 +312,12 @@ export default function App() {
         >
            Signals
         </button>
+        <button
+          className={`tab-btn ${activeTab === 'ops' ? 'active' : ''}`}
+          onClick={() => setActiveTab('ops')}
+        >
+          Ops &amp; Alerts
+        </button>
       </nav>
 
       {activeTab === 'user' && (
@@ -363,6 +370,7 @@ export default function App() {
       {activeTab === 'backtest' && <BacktestRecoveryTab apiBase={API_BASE} />}
       {activeTab === 'dashboard' && <DashboardTab apiBase={API_BASE} />}
       {activeTab === 'signals' && <SignalsTab apiBase={API_BASE} />}
+      {activeTab === 'ops' && <OpsControlTab apiBase={API_BASE} />}
     </div>
   );
 }
