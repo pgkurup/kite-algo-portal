@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import SignalsTab from './SignalsTab.jsx';
 import DashboardTab from './DashboardTab.jsx';
 import StrategiesTab from './StrategiesTab.jsx';
-
+import AutoHedgerTab from './AutoHedgerTab.jsx';
 
 
 
@@ -287,6 +287,12 @@ export default function App() {
           Strategies
         </button>
         <button
+          className={`tab-btn ${activeTab === 'hedger' ? 'active' : ''}`}
+          onClick={() => setActiveTab('hedger')}
+        >
+          AutoHedger
+        </button>
+        <button
            className={`tab-btn ${activeTab === 'dashboard' ? 'active' : ''}`}
            onClick={() => setActiveTab('dashboard')}
         >
@@ -346,6 +352,7 @@ export default function App() {
       )}
 
       {activeTab === 'strategies' && <StrategiesTab apiBase={API_BASE} />}
+      {activeTab === 'hedger' && <AutoHedgerTab apiBase={API_BASE} />}
       {activeTab === 'dashboard' && <DashboardTab apiBase={API_BASE} />}
       {activeTab === 'signals' && <SignalsTab apiBase={API_BASE} />}
     </div>

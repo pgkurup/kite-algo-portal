@@ -787,3 +787,12 @@ body {
   z-index: 2;
   background: var(--bg-main);
 }
+/* AutoHedger Tab (Phase 3C) */
+.hedger-toggles-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.5rem;
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border-color);
+}
