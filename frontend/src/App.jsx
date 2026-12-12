@@ -1,5 +1,7 @@
 import { useState, useEffect } from 'react';
 import SignalsTab from './SignalsTab.jsx';
+import DashboardTab from './DashboardTab.jsx';
+
 
 
 const API_BASE = 'http://localhost:8000/api';
@@ -22,7 +24,7 @@ export default function App() {
   const [loadingMode, setLoadingMode] = useState(''); // 'auto' | 'browser' | ''
   const [error, setError] = useState('');
 
-  const [activeTab, setActiveTab] = useState('user');
+  const [activeTab, setActiveTab] = useState('dashboard');
   const [profile, setProfile] = useState(null);
 
   useEffect(() => {
@@ -349,6 +351,7 @@ export default function App() {
           </p>
         </section>
       )}
+      {activeTab === 'dashboard' && <DashboardTab apiBase={API_BASE} />}
       {activeTab === 'signals' && <SignalsTab apiBase={API_BASE} />}
     </div>
   );

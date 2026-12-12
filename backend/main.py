@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from kiteconnect import KiteConnect
-
+from reconciler import reconcile_broker_state, periodic_reconciler_loop, import_broker_positions
 from config import FRONTEND_URL
 from database import init_db, log_audit_event, db_session
 from auth_service import (
@@ -298,6 +298,21 @@ def market_subscribe(payload: SubscribeRequest):
     market_data.subscribe(payload.tokens)
     return market_data.status()
 
+@app.get("/api/market/quote")
+def market_quote(exchange: str, tradingsymbol: str, token: int | None = None):
+    if token:
+        market_data.subscribe([token])
+        cached = market_data.get_tick(token)
+        if cached and cached.get("ltp"):
+            return {"ltp": cached["ltp"], "source": "websocket"}
+
+    kite = get_kite_client()
+    key = f"{exchange}:{tradingsymbol}"
+    data = kite.quote([key]).get(key, {})
+    return {
+        "ltp": data.get("last_price", 0.0),
+        "source": "rest_quote",
+    }
 
 # --- OMS, Mode, Positions & Reconciliation ---
 
@@ -345,6 +360,16 @@ def api_reconcile():
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Reconciliation failed: {str(e)}")
+
+@app.post("/api/reconcile/import")
+def api_reconcile_import():
+    try:
+        return import_broker_positions()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Position import failed: {str(e)}")
+
 
 
 @app.get("/api/dashboard")

@@ -1,0 +1,762 @@
+import { useState, useEffect, useRef, useCallback } from 'react';
+
+const generateUUID = () =>
+  typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `ord-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+
+export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) {
+  const wsUrl = apiBase.replace(/^http/, 'ws').replace(/\/api\/?$/, '') + '/ws/ticks';
+
+  const [dashboard, setDashboard] = useState(null);
+  const [ticks, setTicks] = useState({});
+  const [wsConnected, setWsConnected] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [reconcileResult, setReconcileResult] = useState(null);
+  const [reconciling, setReconciling] = useState(false);
+
+  // Quick Order Ticket state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState([]);
+  const [selectedInst, setSelectedInst] = useState(null);
+  const [selectedLtp, setSelectedLtp] = useState(null);
+  const [txType, setTxType] = useState('BUY');
+  const [orderType, setOrderType] = useState('MARKET');
+  const [product, setProduct] = useState('MIS');
+  const [quantity, setQuantity] = useState(1);
+  const [price, setPrice] = useState('');
+  const [submittingOrder, setSubmittingOrder] = useState(false);
+  const [orderFeedback, setOrderFeedback] = useState(null);
+
+  const wsRef = useRef(null);
+
+  const fetchDashboard = useCallback(async () => {
+    try {
+      const res = await fetch(`${apiBase}/dashboard`);
+      if (!res.ok) throw new Error(`Dashboard error (${res.status})`);
+      const data = await res.json();
+      setDashboard(data);
+      setError('');
+    } catch (err) {
+      setError(err.message || 'Failed to load dashboard');
+    } finally {
+      setLoading(false);
+    }
+  }, [apiBase]);
+
+  useEffect(() => {
+    fetchDashboard();
+    const timer = setInterval(fetchDashboard, 15000);
+    return () => clearInterval(timer);
+  }, [fetchDashboard]);
+
+  // WebSocket live tick stream (/ws/ticks)
+  useEffect(() => {
+    let isMounted = true;
+    let reconnectTimer = null;
+    let pingTimer = null;
+
+    const connectWs = () => {
+      if (!isMounted) return;
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (!isMounted) return;
+        setWsConnected(true);
+        pingTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send('ping');
+        }, 25000);
+      };
+
+      ws.onmessage = (event) => {
+        if (!isMounted || event.data === 'pong') return;
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'snapshot' && msg.data) {
+            setTicks(msg.data);
+          } else if (msg.type === 'ticks' && msg.data) {
+            setTicks((prev) => ({ ...prev, ...msg.data }));
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      };
+
+      ws.onclose = () => {
+        if (!isMounted) return;
+        setWsConnected(false);
+        clearInterval(pingTimer);
+        reconnectTimer = setTimeout(connectWs, 3000);
+      };
+
+      ws.onerror = () => ws.close();
+    };
+
+    connectWs();
+
+    return () => {
+      isMounted = false;
+      clearInterval(pingTimer);
+      clearTimeout(reconnectTimer);
+      if (wsRef.current) wsRef.current.close();
+    };
+  }, [wsUrl]);
+
+  // Instrument autocomplete search
+  useEffect(() => {
+    if (!searchQuery || searchQuery.trim().length < 2) {
+      setSearchResults([]);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(
+          `${apiBase}/instruments/search?q=${encodeURIComponent(searchQuery.trim())}&limit=10`
+        );
+        if (res.ok) {
+          const data = await res.json();
+          setSearchResults(data.results || []);
+        }
+      } catch {
+        // Ignore search error
+      }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery, apiBase]);
+
+  const handleSelectInstrument = async (inst) => {
+    setSelectedInst(inst);
+    setSelectedLtp(null);
+    setSearchQuery(`${inst.exchange}:${inst.tradingsymbol}`);
+    setSearchResults([]);
+    setQuantity(inst.lot_size || 1);
+    setOrderFeedback(null);
+
+    try {
+      const res = await fetch(
+        `${apiBase}/market/quote?exchange=${encodeURIComponent(
+          inst.exchange
+        )}&tradingsymbol=${encodeURIComponent(inst.tradingsymbol)}&token=${
+          inst.instrument_token
+        }`
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (data.ltp) setSelectedLtp(Number(data.ltp));
+      }
+    } catch {
+      // Ignore quote error
+    }
+  };
+
+
+  const handleModeToggle = async (targetMode) => {
+    if (!dashboard || dashboard.trading_mode === targetMode) return;
+    if (targetMode === 'LIVE') {
+      const confirmed = window.confirm(
+        'WARNING: Switching to LIVE mode will route real-money orders to Zerodha Kite.\n\nAre you sure you want to enable LIVE trading?'
+      );
+      if (!confirmed) return;
+    }
+
+    try {
+      const res = await fetch(`${apiBase}/system/mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: targetMode }),
+      });
+      if (!res.ok) throw new Error('Failed to switch trading mode');
+      await fetchDashboard();
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
+  const handleReconcile = async () => {
+    setReconciling(true);
+    try {
+      const res = await fetch(`${apiBase}/reconcile`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Reconciliation failed');
+      setReconcileResult(data);
+      await fetchDashboard();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setReconciling(false);
+    }
+  };
+
+    const [importing, setImporting] = useState(false);
+
+  const handleImportPositions = async () => {
+    setImporting(true);
+    try {
+      const res = await fetch(`${apiBase}/reconcile/import`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Import failed');
+      setReconcileResult(data.reconcile);
+      await fetchDashboard();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handlePlaceOrder = async (e) => {
+    e.preventDefault();
+    if (!selectedInst) {
+      setOrderFeedback({
+        type: 'error',
+        text: 'Select an instrument from the search dropdown first.',
+      });
+      return;
+    }
+
+    setSubmittingOrder(true);
+    setOrderFeedback(null);
+
+    try {
+      const payload = {
+        client_order_id: generateUUID(),
+        strategy_id: 'MANUAL',
+        exchange: selectedInst.exchange,
+        tradingsymbol: selectedInst.tradingsymbol,
+        transaction_type: txType,
+        quantity: Number(quantity),
+        order_type: orderType,
+        product,
+        price: orderType === 'LIMIT' ? Number(price || 0) : 0,
+      };
+
+      const res = await fetch(`${apiBase}/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Order rejected');
+
+      setOrderFeedback({
+        type: 'success',
+        text: `${data.mode} ${data.transaction_type} ${data.quantity} ${data.tradingsymbol} → ${data.status} (${data.broker_order_id})`,
+      });
+      await fetchDashboard();
+    } catch (err) {
+      setOrderFeedback({ type: 'error', text: err.message });
+    } finally {
+      setSubmittingOrder(false);
+    }
+  };
+
+  if (loading && !dashboard) {
+    return <div className="panel">Loading OMS & Live Market Dashboard...</div>;
+  }
+
+  if (error && !dashboard) {
+    return (
+      <div className="panel">
+        <div className="error-banner">{error}</div>
+        <button className="btn-generate" onClick={fetchDashboard}>
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  const isLive = dashboard?.trading_mode === 'LIVE';
+  const margins = dashboard?.margins || {};
+  const positions = dashboard?.positions || [];
+  const orders = dashboard?.orders || [];
+  const auditEvents = dashboard?.audit_events || [];
+
+  const indexTokens = [
+    { token: '256265', label: 'NIFTY 50' },
+    { token: '260105', label: 'NIFTY BANK' },
+  ];
+
+  const totalUnrealized = positions.reduce(
+    (acc, p) => acc + Number(p.unrealized_pnl || 0),
+    0
+  );
+  const totalRealized = positions.reduce(
+    (acc, p) => acc + Number(p.realized_pnl || 0),
+    0
+  );
+
+  return (
+    <div className="oms-dashboard">
+      {/* Top Control & Ticker Strip */}
+      <div className="oms-topbar">
+        <div className="ticker-strip">
+          {indexTokens.map(({ token, label }) => {
+            const t = ticks[token];
+            return (
+              <div key={token} className="ticker-pill">
+                <span className="ticker-name">{label}</span>
+                <span className="ticker-ltp">
+                  {t
+                    ? `₹${Number(t.ltp).toLocaleString('en-IN', {
+                        minimumFractionDigits: 2,
+                      })}`
+                    : '—'}
+                </span>
+                {t && (
+                  <span className={t.change >= 0 ? 'pos-text' : 'neg-text'}>
+                    {t.change >= 0 ? '+' : ''}
+                    {Number(t.change).toFixed(2)}%
+                  </span>
+                )}
+              </div>
+            );
+          })}
+          <span className={`ws-badge ${wsConnected ? 'ws-on' : 'ws-off'}`}>
+            {wsConnected ? '● Stream Live' : '○ Reconnecting'}
+          </span>
+        </div>
+
+        <div className="mode-controls">
+          <div className="mode-switch">
+            <button
+              type="button"
+              className={!isLive ? 'active-paper' : ''}
+              onClick={() => handleModeToggle('PAPER')}
+            >
+              PAPER
+            </button>
+            <button
+              type="button"
+              className={isLive ? 'active-live' : ''}
+              onClick={() => handleModeToggle('LIVE')}
+            >
+              LIVE
+            </button>
+          </div>
+          <button
+            type="button"
+            className="btn-logout"
+            onClick={handleReconcile}
+            disabled={reconciling}
+          >
+            {reconciling ? 'Reconciling...' : 'Reconcile Broker'}
+          </button>
+        </div>
+      </div>
+
+      {/* Reconciliation Result Banner */}
+      {reconcileResult && (
+        <div
+          className={`reconcile-banner ${
+            reconcileResult.is_clean ? 'banner-ok' : 'banner-warn'
+          }`}
+        >
+          <div>
+            <strong>
+              {reconcileResult.is_clean
+                ? '✓ Broker & Local OMS Positions Match 1:1'
+                : `⚠️ Reconciliation Flagged ${reconcileResult.position_mismatches.length} Position Mismatch(es) & ${reconcileResult.untracked_broker_orders} External Order(s)`}
+            </strong>
+            {!reconcileResult.is_clean && (
+              <div className="mismatch-list">
+                {reconcileResult.position_mismatches.map((m) => (
+                  <span
+                    key={`${m.exchange}-${m.tradingsymbol}`}
+                    className="mismatch-chip"
+                  >
+                    {m.tradingsymbol}: Broker {m.broker_qty} vs Local {m.local_qty}
+                  </span>
+                ))}
+              </div>
+            )}
+            {!reconcileResult.is_clean && (
+              <div style={{ marginTop: '0.65rem' }}>
+                <button
+                  type="button"
+                  className="btn-logout"
+                  onClick={handleImportPositions}
+                  disabled={importing}
+                >
+                  {importing
+                    ? 'Importing into LIVE Positions...'
+                    : 'Import Broker Positions into LIVE OMS'}
+                </button>
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            className="banner-close"
+            onClick={() => setReconcileResult(null)}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* KPI Summary Cards */}
+      <div className="profile-grid" style={{ marginTop: 0 }}>
+        <div className="info-box">
+          <div className="info-label">Available Cash</div>
+          <div className="info-value">
+            ₹
+            {Number(margins.available_cash || 0).toLocaleString('en-IN', {
+              maximumFractionDigits: 2,
+            })}
+          </div>
+          <div className="kpi-sub">
+            Net Margin: ₹
+            {Number(margins.net || 0).toLocaleString('en-IN', {
+              maximumFractionDigits: 0,
+            })}
+          </div>
+        </div>
+
+        <div className="info-box">
+          <div className="info-label">{dashboard.trading_mode} Total P&L</div>
+          <div
+            className={`info-value ${
+              totalRealized + totalUnrealized >= 0 ? 'pos-text' : 'neg-text'
+            }`}
+          >
+            {totalRealized + totalUnrealized >= 0 ? '+' : ''}₹
+            {(totalRealized + totalUnrealized).toFixed(2)}
+          </div>
+          <div className="kpi-sub">
+            Realized: ₹{totalRealized.toFixed(2)} • Unrealized: ₹
+            {totalUnrealized.toFixed(2)}
+          </div>
+        </div>
+
+        <div className="info-box">
+          <div className="info-label">KiteTicker Feed</div>
+          <div className="info-value">
+            {dashboard.websocket?.connected ? 'Connected' : 'Off-Market / Idle'}
+          </div>
+          <div className="kpi-sub">
+            {dashboard.websocket?.subscribed_count || 0} subscribed •{' '}
+            {dashboard.websocket?.cached_ticks || 0} cached
+          </div>
+        </div>
+
+        <div className="info-box">
+          <div className="info-label">Instrument Master</div>
+          <div className="info-value">
+            {Number(dashboard.instruments?.total_instruments || 0).toLocaleString()}
+          </div>
+          <div className="kpi-sub">
+            Synced: {dashboard.instruments?.synced_date || 'Pending'}
+          </div>
+        </div>
+      </div>
+
+      {/* Main Workspace: Quick Order Ticket + Positions */}
+      <div className="oms-workspace">
+        <section className="panel">
+          <h3 style={{ marginBottom: '0.9rem' }}>
+            Quick Order Ticket ({dashboard.trading_mode})
+          </h3>
+          <form onSubmit={handlePlaceOrder}>
+            <div className="form-group autocomplete-wrap">
+              <label>Instrument Search (NSE / NFO)</label>
+              <input
+                type="text"
+                placeholder="Type INFY, NIFTY, BANKNIFTY..."
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setSelectedInst(null);
+                }}
+              />
+              {searchResults.length > 0 && (
+                <ul className="autocomplete-list">
+                  {searchResults.map((item) => (
+                    <li
+                      key={item.instrument_token}
+                      onClick={() => handleSelectInstrument(item)}
+                    >
+                      <strong>{item.tradingsymbol}</strong>
+                      <span>
+                        {item.exchange} • Lot: {item.lot_size}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {selectedInst && (() => {
+              const liveTick = ticks[String(selectedInst.instrument_token)];
+              const displayLtp = liveTick ? Number(liveTick.ltp) : selectedLtp;
+              const estValue = displayLtp ? displayLtp * Number(quantity || 0) : null;
+
+              return (
+                <div className="selected-inst-meta">
+                  <div>
+                    Token: <code>{selectedInst.instrument_token}</code> • Lot Size:{' '}
+                    <strong>{selectedInst.lot_size}</strong> • Tick:{' '}
+                    {selectedInst.tick_size}
+                  </div>
+                  <div style={{ marginTop: '0.25rem' }}>
+                    LTP:{' '}
+                    <strong>
+                      {displayLtp != null
+                        ? `₹${displayLtp.toLocaleString('en-IN', {
+                            minimumFractionDigits: 2,
+                          })}`
+                        : 'Fetching...'}
+                    </strong>
+                    {estValue != null && (
+                      <span>
+                        {' '}
+                        • Est. Value: ₹
+                        {estValue.toLocaleString('en-IN', {
+                          maximumFractionDigits: 2,
+                        })}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
+
+            <div className="oms-form-row">
+              <div className="form-group">
+                <label>Side</label>
+                <select
+                  className="oms-select"
+                  value={txType}
+                  onChange={(e) => setTxType(e.target.value)}
+                >
+                  <option value="BUY">BUY</option>
+                  <option value="SELL">SELL</option>
+                </select>
+              </div>
+              <div className="form-group">
+                <label>Product</label>
+                <select
+                  className="oms-select"
+                  value={product}
+                  onChange={(e) => setProduct(e.target.value)}
+                >
+                  <option value="MIS">MIS (Intraday)</option>
+                  <option value="NRML">NRML (Overnight)</option>
+                  <option value="CNC">CNC (Delivery)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="oms-form-row">
+              <div className="form-group">
+                <label>Order Type</label>
+                <select
+                  className="oms-select"
+                  value={orderType}
+                  onChange={(e) => setOrderType(e.target.value)}
+                >
+                  <option value="MARKET">MARKET</option>
+                  <option value="LIMIT">LIMIT</option>
+                </select>
+              </div>
+              <div className="form-group">
+                <label>Quantity</label>
+                <input
+                  type="number"
+                  min={selectedInst?.lot_size || 1}
+                  step={selectedInst?.lot_size || 1}
+                  value={quantity}
+                  onChange={(e) => setQuantity(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {orderType === 'LIMIT' && (
+              <div className="form-group">
+                <label>Limit Price (₹)</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  value={price}
+                  onChange={(e) => setPrice(e.target.value)}
+                  required
+                />
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={submittingOrder}
+              className={`btn-primary ${txType === 'BUY' ? 'btn-buy' : 'btn-sell'}`}
+            >
+              {submittingOrder
+                ? 'Submitting...'
+                : `${txType} ${
+                    selectedInst ? selectedInst.tradingsymbol : 'Order'
+                  } (${dashboard.trading_mode})`}
+            </button>
+
+            {orderFeedback && (
+              <div
+                className={`order-feedback ${
+                  orderFeedback.type === 'error' ? 'fb-err' : 'fb-ok'
+                }`}
+              >
+                {orderFeedback.text}
+              </div>
+            )}
+          </form>
+        </section>
+
+        <section className="panel">
+          <div className="panel-header">
+            <h3>Positions ({dashboard.trading_mode})</h3>
+            <button type="button" className="btn-logout" onClick={fetchDashboard}>
+              Refresh
+            </button>
+          </div>
+          {positions.length === 0 ? (
+            <p className="subtitle">
+              No {dashboard.trading_mode} positions recorded yet.
+            </p>
+          ) : (
+            <div className="table-wrapper">
+              <table className="signals-table">
+                <thead>
+                  <tr>
+                    <th>Symbol</th>
+                    <th>Prod</th>
+                    <th className="num">Qty</th>
+                    <th className="num">Avg</th>
+                    <th className="num">LTP</th>
+                    <th className="num">Total P&L</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {positions.map((pos) => {
+                    const liveTick = ticks[String(pos.instrument_token)];
+                    const ltp = liveTick ? Number(liveTick.ltp) : Number(pos.ltp);
+                    const unrealized =
+                      pos.net_qty !== 0
+                        ? (ltp - Number(pos.avg_price)) * Number(pos.net_qty)
+                        : 0;
+                    const totalPnl = Number(pos.realized_pnl) + unrealized;
+
+                    return (
+                      <tr key={pos.id}>
+                        <td className="ticker-cell">
+                          {pos.tradingsymbol}{' '}
+                          <span className="sub-tag">{pos.exchange}</span>
+                        </td>
+                        <td>{pos.product}</td>
+                        <td
+                          className={`num ${
+                            pos.net_qty > 0
+                              ? 'pos-text'
+                              : pos.net_qty < 0
+                              ? 'neg-text'
+                              : ''
+                          }`}
+                        >
+                          {pos.net_qty}
+                        </td>
+                        <td className="num">₹{Number(pos.avg_price).toFixed(2)}</td>
+                        <td className="num">₹{ltp.toFixed(2)}</td>
+                        <td
+                          className={`num ${
+                            totalPnl >= 0 ? 'pos-text' : 'neg-text'
+                          }`}
+                        >
+                          <strong>
+                            {totalPnl >= 0 ? '+' : ''}₹{totalPnl.toFixed(2)}
+                          </strong>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Bottom Grid: Recent Orders & Audit Log */}
+      <div className="oms-workspace">
+        <section className="panel">
+          <h3 style={{ marginBottom: '0.9rem' }}>
+            Recent Orders ({dashboard.trading_mode})
+          </h3>
+          {orders.length === 0 ? (
+            <p className="subtitle">
+              No orders placed in {dashboard.trading_mode} mode.
+            </p>
+          ) : (
+            <div className="table-wrapper">
+              <table className="signals-table">
+                <thead>
+                  <tr>
+                    <th>Symbol</th>
+                    <th>Side</th>
+                    <th className="num">Qty</th>
+                    <th className="num">Fill</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {orders.map((ord) => (
+                    <tr key={ord.client_order_id}>
+                      <td className="ticker-cell">{ord.tradingsymbol}</td>
+                      <td
+                        className={
+                          ord.transaction_type === 'BUY' ? 'pos-text' : 'neg-text'
+                        }
+                      >
+                        {ord.transaction_type}
+                      </td>
+                      <td className="num">
+                        {ord.filled_qty}/{ord.quantity}
+                      </td>
+                      <td className="num">
+                        {ord.average_price > 0
+                          ? `₹${Number(ord.average_price).toFixed(2)}`
+                          : '—'}
+                      </td>
+                      <td>
+                        <span
+                          className={`status-pill st-${ord.status.toLowerCase()}`}
+                        >
+                          {ord.status}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <section className="panel">
+          <h3 style={{ marginBottom: '0.9rem' }}>System Audit Log</h3>
+          <div className="audit-list">
+            {auditEvents.map((ev) => (
+              <div
+                key={ev.id}
+                className={`audit-item sev-${ev.severity.toLowerCase()}`}
+              >
+                <div className="audit-meta">
+                  <span>{ev.event_type}</span>
+                  <span>{new Date(ev.created_at).toLocaleTimeString()}</span>
+                </div>
+                <div>{ev.message}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

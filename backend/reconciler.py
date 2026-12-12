@@ -3,6 +3,8 @@ from database import db_session, log_audit_event, utc_now
 from auth_service import get_kite_client
 from market_data import market_data
 from oms import _apply_fill_to_position
+from datetime import datetime, timezone
+
 
 
 def reconcile_broker_state() -> dict:
@@ -143,3 +145,95 @@ async def periodic_reconciler_loop(interval_seconds: int = 60):
         except Exception:
             # Session might be logged out or market closed; retry on next tick
             pass
+
+def import_broker_positions() -> dict:
+    """
+    Imports/syncs Zerodha net positions into local SQLite LIVE positions
+    under strategy_id='EXTERNAL' so manual/external positions are tracked
+    in the UI, included in AutoHedger delta calculations, and stop
+    triggering RECONCILE_MISMATCH warnings.
+    """
+    kite = get_kite_client()
+    net_positions = kite.positions().get("net", [])
+    now = datetime.now(timezone.utc).isoformat()
+
+    imported_count = 0
+    tokens_to_sub = []
+
+    with db_session() as conn:
+        for bp in net_positions:
+            exchange = bp.get("exchange", "")
+            symbol = bp.get("tradingsymbol", "")
+            product = bp.get("product", "NRML")
+            broker_qty = int(bp.get("quantity", 0))
+            avg_price = float(bp.get("average_price", 0.0))
+            realized = float(bp.get("realised", 0.0))
+            unrealized = float(bp.get("unrealised", 0.0))
+
+            if broker_qty == 0 and realized == 0:
+                continue
+
+            token = int(bp.get("instrument_token") or 0)
+            if not token:
+                inst = lookup_instrument(exchange, symbol)
+                if inst:
+                    token = int(inst["instrument_token"])
+
+            if token:
+                tokens_to_sub.append(token)
+
+            existing = conn.execute(
+                """
+                SELECT id FROM positions
+                WHERE mode = 'LIVE' AND exchange = ? AND tradingsymbol = ? AND product = ?
+                """,
+                (exchange, symbol, product),
+            ).fetchone()
+
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE positions
+                    SET net_qty = ?, avg_price = ?, realized_pnl = ?, unrealized_pnl = ?,
+                        instrument_token = COALESCE(NULLIF(?, 0), instrument_token),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (broker_qty, avg_price, realized, unrealized, token, now, existing["id"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO positions (
+                        mode, strategy_id, exchange, tradingsymbol, instrument_token,
+                        product, net_qty, avg_price, realized_pnl, unrealized_pnl, updated_at
+                    ) VALUES ('LIVE', 'EXTERNAL', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        exchange,
+                        symbol,
+                        token,
+                        product,
+                        broker_qty,
+                        avg_price,
+                        realized,
+                        unrealized,
+                        now,
+                    ),
+                )
+            imported_count += 1
+
+    if tokens_to_sub:
+        market_data.subscribe(tokens_to_sub)
+
+    log_audit_event(
+        "POSITIONS_IMPORTED",
+        f"Imported/synced {imported_count} broker LIVE position(s) into local OMS.",
+        severity="INFO",
+    )
+
+    return {
+        "status": "imported",
+        "imported_count": imported_count,
+        "reconcile": reconcile_broker_state(),
+    }
