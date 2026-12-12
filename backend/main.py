@@ -37,6 +37,15 @@ from oms import (
 )
 from reconciler import reconcile_broker_state, periodic_reconciler_loop
 from signals_scanner import scan_nifty100_crossovers
+from risk_engine import (
+    RiskLimitsUpdate,
+    get_risk_limits,
+    update_risk_limits,
+    compute_daily_pnl,
+    trigger_kill_switch,
+    reset_kill_switch,
+)
+
 
 
 
@@ -370,6 +379,39 @@ def api_reconcile_import():
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Position import failed: {str(e)}")
 
+# --- Pre-Trade Risk Engine & Kill Switch ---
+
+class KillSwitchRequest(BaseModel):
+    reason: str = "Manual emergency kill switch triggered"
+    flatten: bool = True
+
+
+@app.get("/api/risk/status")
+def api_risk_status(mode: str | None = None):
+    active_mode = (mode or get_trading_mode()).upper()
+    return {
+        "limits": get_risk_limits(),
+        "pnl": compute_daily_pnl(active_mode),
+    }
+
+
+@app.post("/api/risk/limits")
+def api_update_risk_limits(payload: RiskLimitsUpdate):
+    updated = update_risk_limits(payload.model_dump(exclude_none=True))
+    return {"limits": updated}
+
+
+@app.post("/api/risk/kill-switch")
+def api_trigger_kill_switch(payload: KillSwitchRequest):
+    try:
+        return trigger_kill_switch(reason=payload.reason, flatten=payload.flatten)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Kill switch execution failed: {str(e)}")
+
+
+@app.post("/api/risk/reset")
+def api_reset_kill_switch():
+    return {"limits": reset_kill_switch()}
 
 
 @app.get("/api/dashboard")

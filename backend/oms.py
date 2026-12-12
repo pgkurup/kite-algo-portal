@@ -5,6 +5,8 @@ from database import db_session, log_audit_event, utc_now
 from auth_service import get_kite_client
 from instrument_master import lookup_instrument
 from market_data import market_data
+from risk_engine import validate_order_risk
+
 
 
 class OrderRequest(BaseModel):
@@ -125,7 +127,7 @@ def _apply_fill_to_position(
     )
 
 
-def place_order(req: OrderRequest) -> dict:
+def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
     """Idempotently validates, persists, and routes an order in PAPER or LIVE mode."""
     with db_session() as conn:
         existing = conn.execute(
@@ -158,8 +160,24 @@ def place_order(req: OrderRequest) -> dict:
         )
 
     token = int(inst["instrument_token"])
+
+    if not bypass_risk:
+        validate_order_risk(
+            mode=mode,
+            strategy_id=req.strategy_id,
+            exchange=exchange,
+            tradingsymbol=symbol,
+            instrument_token=token,
+            transaction_type=tx_type,
+            product=product,
+            quantity=req.quantity,
+            price=req.price,
+            last_price=float(inst["last_price"] or 0.0),
+        )
+
     market_data.subscribe([token])
     now = utc_now()
+
 
     with db_session() as conn:
         conn.execute(
