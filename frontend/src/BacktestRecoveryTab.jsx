@@ -371,9 +371,16 @@ export default function BacktestRecoveryTab({ apiBase }) {
                   className="oms-select"
                   style={{ padding: '0.52rem 0.7rem' }}
                   value={btForm.strategy_id}
-                  onChange={(e) =>
-                    setBtForm({ ...btForm, strategy_id: e.target.value })
-                  }
+                  onChange={(e) => {
+                    const nextStrat = e.target.value;
+                    setBtForm((prev) => ({
+                      ...prev,
+                      strategy_id: nextStrat,
+                      ...(nextStrat === 'NIFTY_1M_MOMENTUM_OPT'
+                        ? { exchange: 'NSE', tradingsymbol: 'NIFTY 50' }
+                        : {}),
+                    }));
+                  }}
                 >
                   {strategies.length > 0 ? (
                     strategies.map((s) => (
@@ -396,6 +403,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
                   className="oms-select"
                   style={{ padding: '0.52rem 0.7rem' }}
                   value={btForm.exchange}
+                  disabled={btForm.strategy_id === 'NIFTY_1M_MOMENTUM_OPT'}
                   onChange={(e) =>
                     setBtForm({ ...btForm, exchange: e.target.value })
                   }
@@ -411,14 +419,14 @@ export default function BacktestRecoveryTab({ apiBase }) {
                 <input
                   type="text"
                   value={btForm.tradingsymbol}
+                  disabled={btForm.strategy_id === 'NIFTY_1M_MOMENTUM_OPT'}
+                  required={btForm.strategy_id !== 'NIFTY_1M_MOMENTUM_OPT'}
                   onChange={(e) =>
                     setBtForm({ ...btForm, tradingsymbol: e.target.value })
                   }
                   placeholder="INFY"
-                  required
                 />
               </div>
-
               <div className="control-item">
                 <label>Candle Interval</label>
                 <select
