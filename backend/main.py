@@ -56,7 +56,7 @@ from auto_hedger import auto_hedger
 from recovery_engine import recovery_engine
 from backtester import backtest_engine, BacktestRequest
 from scheduler_engine import scheduler_engine
-
+from alert_service import alert_service
 
 
 
@@ -704,3 +704,50 @@ def api_ops_eod_squareoff(payload: EodSquareOffRequest):
 @app.get("/api/ops/events")
 def api_ops_events(limit: int = 25):
     return {"events": scheduler_engine.list_events(limit=limit)}
+
+class AlertConfigPatch(BaseModel):
+    enabled: bool | None = None
+    telegram_enabled: bool | None = None
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    discord_enabled: bool | None = None
+    discord_webhook_url: str | None = None
+    notify_kill_switch: bool | None = None
+    notify_recovery_drift: bool | None = None
+    notify_auto_hedger: bool | None = None
+    notify_eod_squareoff: bool | None = None
+    notify_premarket_failures: bool | None = None
+
+
+class TestAlertRequest(BaseModel):
+    title: str = "Algo Trading Watchdog Test"
+    message: str = "Telegram & Discord alert pipeline verified successfully."
+    severity: str = "INFO"
+
+
+@app.get("/api/ops/alerts/config")
+def api_get_alert_config():
+    return {"config": alert_service.get_config(mask_secrets=True)}
+
+
+@app.post("/api/ops/alerts/config")
+def api_update_alert_config(req: AlertConfigPatch):
+    updated = alert_service.update_config(req.model_dump())
+    return {"config": updated}
+
+
+@app.post("/api/ops/alerts/test")
+def api_send_test_alert(req: TestAlertRequest):
+    result = alert_service.dispatch_sync(
+        event_type="MANUAL_TEST",
+        title=req.title,
+        message=req.message,
+        severity=req.severity,
+        force=True,
+    )
+    return {"result": result}
+
+
+@app.get("/api/ops/alerts/logs")
+def api_get_alert_logs(limit: int = 30):
+    return {"logs": alert_service.list_logs(limit=limit)}

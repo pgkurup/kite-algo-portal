@@ -15,3 +15,7 @@ DEFAULT_TRADING_MODE = os.getenv("TRADING_MODE", "PAPER").upper()
 
 # Exchanges synced into local instrument master
 SYNC_EXCHANGES = ["NSE", "NFO"]
+# Phase 5B: Optional Real-Time Alerting Defaults (also configurable via SQLite UI)
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")

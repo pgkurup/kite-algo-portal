@@ -14,6 +14,8 @@ from instrument_master import get_option_chain, get_option_expiries, lookup_inst
 from market_data import market_data
 from oms import OrderRequest, get_trading_mode, place_order
 from risk_engine import get_risk_limits
+from alert_service import alert_service
+
 
 
 class AutoHedgerWorker:
@@ -235,7 +237,19 @@ class AutoHedgerWorker:
             f"Delta {delta_before:+.2f} -> ~{delta_after_est:+.2f} lots",
             severity="WARN",
         )
+        alert_service.notify_async(
+            event_type="AUTO_HEDGER",
+            title=f"AutoHedger Executed ({action_type})",
+            message=(
+                f"[{mode}] {underlying}: {transaction_type} {quantity} {tradingsymbol}\n"
+                f"Reason: {trigger_reason}\n"
+                f"Delta: {delta_before:+.2f} -> ~{delta_after_est:+.2f} lots"
+            ),
+            severity="WARN",
+        )
+
         return res
+
 
     def evaluate_once(self, force: bool = False) -> dict:
         """

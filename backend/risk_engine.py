@@ -3,6 +3,7 @@ from pydantic import BaseModel
 from database import db_session, log_audit_event, utc_now
 from auth_service import get_kite_client
 from market_data import market_data
+from alert_service import alert_service
 
 
 DEFAULT_RISK_LIMITS = {
@@ -121,6 +122,13 @@ def trigger_kill_switch(reason: str = "Manual emergency kill switch triggered", 
         f"KILL SWITCH ACTIVATED ({mode}): {reason}",
         severity="ERROR",
     )
+    alert_service.notify_async(
+        event_type="KILL_SWITCH",
+        title="EMERGENCY KILL SWITCH ACTIVATED",
+        message=f"[{mode}] Reason: {reason}\nAll automated strategies paused and open orders cancelled.",
+        severity="CRITICAL",
+    )
+
     from strategy_engine import strategy_engine
     paused_strategies = strategy_engine.pause_all(reason=f"Kill Switch: {reason}")
 

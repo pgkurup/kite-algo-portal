@@ -6,6 +6,8 @@ from oms import get_trading_mode
 from reconciler import reconcile_broker_state
 from strategy_engine import strategy_engine
 from risk_engine import get_risk_limits
+from alert_service import alert_service
+
 
 
 class RecoveryEngine:
@@ -211,7 +213,13 @@ class RecoveryEngine:
 
             severity = "WARN" if (unclean or total_drifts > 0) else "INFO"
             log_audit_event("RECOVERY_CHECK", summary, severity=severity)
-
+            if unclean or total_drifts > 0 or status == "BROKER_OFFLINE":
+                alert_service.notify_async(
+                    event_type="RECOVERY_DRIFT",
+                    title=f"Recovery Alert: {status}",
+                    message=summary,
+                    severity="CRITICAL" if total_drifts > 0 else "WARN",
+                )
             report = {
                 "trigger_type": trigger_type,
                 "unclean_shutdown": unclean,

@@ -15,6 +15,8 @@ from instrument_master import sync_instruments
 from reconciler import reconcile_broker_state
 from strategy_engine import strategy_engine
 from oms import OrderRequest, place_order, get_trading_mode
+from alert_service import alert_service
+
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -205,6 +207,14 @@ class MarketSchedulerEngine:
             summary,
             severity="INFO" if status == "OK" else "WARN",
         )
+        if status != "OK":
+            alert_service.notify_async(
+                event_type="PREMARKET_ALERT",
+                title=f"Pre-Market Sync {status}",
+                message=summary,
+                severity="ERROR" if status == "FAILED" else "WARN",
+            )
+
         return self._record_ops_event(
             job_name="PRE_MARKET_SYNC",
             trigger_type=trigger_type,
@@ -350,6 +360,12 @@ class MarketSchedulerEngine:
         log_audit_event(
             "OPS_EOD_SQUAREOFF",
             summary,
+            severity="INFO" if not errors else "ERROR",
+        )
+        alert_service.notify_async(
+            event_type="EOD_SQUAREOFF",
+            title=f"15:15 EOD Square-Off ({status})",
+            message=summary,
             severity="INFO" if not errors else "ERROR",
         )
         return self._record_ops_event(

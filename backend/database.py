@@ -199,6 +199,17 @@ def init_db():
                 details_json TEXT,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS alert_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'INFO',
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                channels TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'SENT',
+                error_detail TEXT,
+                created_at TEXT NOT NULL
+            );
             """
         )
 
