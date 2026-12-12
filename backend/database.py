@@ -153,6 +153,43 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'EXECUTED',
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS recovery_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trigger_type TEXT NOT NULL,
+                unclean_shutdown INTEGER NOT NULL DEFAULT 0,
+                trading_mode TEXT NOT NULL,
+                status TEXT NOT NULL,
+                stale_orders_cleaned INTEGER NOT NULL DEFAULT 0,
+                drift_count INTEGER NOT NULL DEFAULT 0,
+                strategies_halted INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL,
+                details_json TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS backtest_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT UNIQUE NOT NULL,
+                strategy_id TEXT NOT NULL,
+                exchange TEXT NOT NULL,
+                tradingsymbol TEXT NOT NULL,
+                interval TEXT NOT NULL,
+                days INTEGER NOT NULL,
+                data_source TEXT NOT NULL,
+                initial_capital REAL NOT NULL,
+                final_equity REAL NOT NULL,
+                net_pnl REAL NOT NULL,
+                return_pct REAL NOT NULL,
+                total_orders INTEGER NOT NULL,
+                win_rate_pct REAL NOT NULL,
+                profit_factor REAL NOT NULL,
+                max_drawdown_pct REAL NOT NULL,
+                sharpe_ratio REAL NOT NULL,
+                params_json TEXT NOT NULL,
+                metrics_json TEXT NOT NULL,
+                equity_curve_json TEXT NOT NULL,
+                trades_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
 

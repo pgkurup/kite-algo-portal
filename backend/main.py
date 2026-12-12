@@ -53,6 +53,10 @@ from greeks_engine import (
     list_hedge_events,
 )
 from auto_hedger import auto_hedger
+from recovery_engine import recovery_engine
+from backtester import backtest_engine, BacktestRequest
+
+
 
 
 
@@ -87,7 +91,9 @@ async def lifespan(app: FastAPI):
     init_db()
     market_data.set_event_loop(asyncio.get_running_loop())
     strategy_engine.initialize()
+    recovery_engine.run_recovery(trigger_type="BOOT", halt_on_drift=True)
     log_audit_event("SYSTEM_STARTUP", "FastAPI server started and SQLite initialized.")
+
 
     try:
         await asyncio.to_thread(_boot_live_services)
@@ -391,6 +397,26 @@ def api_reconcile_import():
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Position import failed: {str(e)}")
 
+# --- Crash Recovery & Ledger Reconciliation (Phase 4A) ---
+
+@app.get("/api/recovery/status")
+def api_recovery_status():
+    return recovery_engine.status()
+
+
+@app.post("/api/recovery/reconcile")
+def api_recovery_reconcile(halt_on_drift: bool = True):
+    try:
+        return recovery_engine.run_recovery(trigger_type="MANUAL", halt_on_drift=halt_on_drift)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Recovery check failed: {str(e)}")
+
+
+@app.get("/api/recovery/logs")
+def api_recovery_logs(limit: int = 20):
+    return {"logs": recovery_engine.list_logs(limit=limit)}
+
+
 # --- Pre-Trade Risk Engine & Kill Switch ---
 
 class KillSwitchRequest(BaseModel):
@@ -455,6 +481,29 @@ def api_dashboard():
         "orders": list_orders(mode=mode, limit=25),
         "audit_events": events,
     }
+# --- Historical Strategy Backtester (Phase 4B) ---
+
+@app.post("/api/backtest/run")
+def api_run_backtest(payload: BacktestRequest):
+    try:
+        return backtest_engine.run_backtest(payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Backtest execution failed: {str(e)}")
+
+
+@app.get("/api/backtest/history")
+def api_backtest_history(limit: int = 20):
+    return {"runs": backtest_engine.list_runs(limit=limit)}
+
+
+@app.get("/api/backtest/{run_id}")
+def api_get_backtest(run_id: str):
+    try:
+        return backtest_engine.get_run(run_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 # --- Strategy Engine & Lifecycle Controls ---
 
