@@ -3,6 +3,7 @@ import SignalsTab from './SignalsTab.jsx';
 import DashboardTab from './DashboardTab.jsx';
 import StrategiesTab from './StrategiesTab.jsx';
 import AutoHedgerTab from './AutoHedgerTab.jsx';
+import BacktestRecoveryTab from './BacktestRecoveryTab.jsx';
 
 
 
@@ -293,6 +294,12 @@ export default function App() {
           AutoHedger
         </button>
         <button
+          className={`tab-btn ${activeTab === 'backtest' ? 'active' : ''}`}
+          onClick={() => setActiveTab('backtest')}
+        >
+          Backtest &amp; Recovery
+        </button>
+        <button
            className={`tab-btn ${activeTab === 'dashboard' ? 'active' : ''}`}
            onClick={() => setActiveTab('dashboard')}
         >
@@ -353,6 +360,7 @@ export default function App() {
 
       {activeTab === 'strategies' && <StrategiesTab apiBase={API_BASE} />}
       {activeTab === 'hedger' && <AutoHedgerTab apiBase={API_BASE} />}
+      {activeTab === 'backtest' && <BacktestRecoveryTab apiBase={API_BASE} />}
       {activeTab === 'dashboard' && <DashboardTab apiBase={API_BASE} />}
       {activeTab === 'signals' && <SignalsTab apiBase={API_BASE} />}
     </div>
