@@ -1,6 +1,8 @@
 import { useState, useEffect } from 'react';
 import SignalsTab from './SignalsTab.jsx';
 import DashboardTab from './DashboardTab.jsx';
+import StrategiesTab from './StrategiesTab.jsx';
+
 
 
 
@@ -343,14 +345,7 @@ export default function App() {
         </section>
       )}
 
-      {activeTab === 'strategies' && (
-        <section className="panel">
-          <h3>Strategies</h3>
-          <p className="subtitle" style={{ marginTop: '0.75rem' }}>
-            Add new tabs in <code>App.jsx</code> to connect your order and ticker endpoints.
-          </p>
-        </section>
-      )}
+      {activeTab === 'strategies' && <StrategiesTab apiBase={API_BASE} />}
       {activeTab === 'dashboard' && <DashboardTab apiBase={API_BASE} />}
       {activeTab === 'signals' && <SignalsTab apiBase={API_BASE} />}
     </div>
