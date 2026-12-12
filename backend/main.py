@@ -55,6 +55,7 @@ from greeks_engine import (
 from auto_hedger import auto_hedger
 from recovery_engine import recovery_engine
 from backtester import backtest_engine, BacktestRequest
+from scheduler_engine import scheduler_engine
 
 
 
@@ -102,7 +103,9 @@ async def lifespan(app: FastAPI):
 
     reconcile_task = asyncio.create_task(periodic_reconciler_loop(60))
     auto_hedger.start()
+    scheduler_engine.start()
     yield
+    scheduler_engine.stop()
     auto_hedger.stop()
     reconcile_task.cancel()
     strategy_engine.pause_all("Server shutdown")
@@ -646,3 +649,58 @@ def get_sma_signals(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Signal scan failed: {str(e)}")
+
+# --- IST Market Scheduler & EOD Square-Off (Phase 5A) ---
+
+class SchedulerConfigUpdate(BaseModel):
+    enabled: bool | None = None
+    premarket_enabled: bool | None = None
+    premarket_time: str | None = None
+    eod_squareoff_enabled: bool | None = None
+    eod_squareoff_time: str | None = None
+    squareoff_products: list[str] | None = None
+    weekdays_only: bool | None = None
+
+
+class EodSquareOffRequest(BaseModel):
+    dry_run: bool = False
+    products: list[str] | None = None
+
+
+@app.get("/api/ops/scheduler")
+def api_ops_scheduler_status():
+    return scheduler_engine.status()
+
+
+@app.post("/api/ops/scheduler/config")
+def api_ops_scheduler_config(payload: SchedulerConfigUpdate):
+    try:
+        updated = scheduler_engine.update_config(payload.model_dump(exclude_none=True))
+        return {"config": updated}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid scheduler config: {str(e)}")
+
+
+@app.post("/api/ops/premarket-sync")
+def api_ops_premarket_sync():
+    try:
+        return scheduler_engine.run_premarket_routine(trigger_type="MANUAL")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Pre-market routine failed: {str(e)}")
+
+
+@app.post("/api/ops/eod-squareoff")
+def api_ops_eod_squareoff(payload: EodSquareOffRequest):
+    try:
+        return scheduler_engine.run_eod_squareoff(
+            trigger_type="MANUAL",
+            dry_run=payload.dry_run,
+            products=payload.products,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"EOD square-off failed: {str(e)}")
+
+
+@app.get("/api/ops/events")
+def api_ops_events(limit: int = 25):
+    return {"events": scheduler_engine.list_events(limit=limit)}
