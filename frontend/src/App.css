@@ -774,3 +774,16 @@ body {
   background: rgba(139, 148, 158, 0.15);
   color: var(--text-secondary);
 }
+
+/* Scrollable Recent Orders Table */
+.orders-scroll {
+  max-height: 290px;
+  overflow-y: auto;
+}
+
+.orders-scroll thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-main);
+}

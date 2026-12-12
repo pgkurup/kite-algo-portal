@@ -46,6 +46,12 @@ from risk_engine import (
     reset_kill_switch,
 )
 from strategy_engine import strategy_engine
+from greeks_engine import (
+    compute_portfolio_greeks,
+    get_hedger_config,
+    update_hedger_config,
+    list_hedge_events,
+)
 
 
 
@@ -490,6 +496,43 @@ def api_update_strategy_params(strategy_id: str, payload: StrategyParamsRequest)
         return strategy_engine.update_params(strategy_id, payload.params)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+# --- Option Greeks & AutoHedger Endpoints (Phase 3A) ---
+
+class HedgerConfigUpdate(BaseModel):
+    enabled: bool | None = None
+    max_net_delta_lots: float | None = None
+    target_net_delta_lots: float | None = None
+    hedge_wing_offset_strikes: int | None = None
+    protect_naked_shorts: bool | None = None
+    max_short_wing_distance: int | None = None
+    cooldown_seconds: int | None = None
+    auto_unwind_excess: bool | None = None
+    product: str | None = None
+
+
+@app.get("/api/greeks/exposure")
+def api_greeks_exposure(mode: str | None = None):
+    return compute_portfolio_greeks(mode=mode)
+
+
+@app.get("/api/hedger/config")
+def api_get_hedger_config():
+    return {"config": get_hedger_config()}
+
+
+@app.post("/api/hedger/config")
+def api_update_hedger_config(payload: HedgerConfigUpdate):
+    try:
+        updated = update_hedger_config(payload.model_dump(exclude_none=True))
+        return {"config": updated}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/hedger/events")
+def api_list_hedge_events(mode: str | None = None, limit: int = 30):
+    return {"events": list_hedge_events(mode=mode, limit=limit)}
+
 
 # --- Instrument Master Endpoints ---
 

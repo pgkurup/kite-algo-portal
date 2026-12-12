@@ -124,6 +124,35 @@ def init_db():
                 last_error TEXT,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS hedger_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                max_net_delta_lots REAL NOT NULL DEFAULT 2.0,
+                target_net_delta_lots REAL NOT NULL DEFAULT 0.5,
+                hedge_wing_offset_strikes INTEGER NOT NULL DEFAULT 4,
+                protect_naked_shorts INTEGER NOT NULL DEFAULT 1,
+                max_short_wing_distance INTEGER NOT NULL DEFAULT 6,
+                cooldown_seconds INTEGER NOT NULL DEFAULT 30,
+                auto_unwind_excess INTEGER NOT NULL DEFAULT 1,
+                product TEXT NOT NULL DEFAULT 'MIS',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS hedge_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mode TEXT NOT NULL,
+                underlying TEXT NOT NULL,
+                trigger_reason TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                tradingsymbol TEXT NOT NULL,
+                transaction_type TEXT NOT NULL,
+                quantity INTEGER NOT NULL,
+                delta_before REAL NOT NULL,
+                delta_after_est REAL NOT NULL,
+                client_order_id TEXT,
+                status TEXT NOT NULL DEFAULT 'EXECUTED',
+                created_at TEXT NOT NULL
+            );
             """
         )
 

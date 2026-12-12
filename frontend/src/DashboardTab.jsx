@@ -723,7 +723,7 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
               No orders placed in {dashboard.trading_mode} mode.
             </p>
           ) : (
-            <div className="table-wrapper">
+            <div className="table-wrapper orders-scroll" >
               <table className="signals-table">
                 <thead>
                   <tr>
