@@ -52,7 +52,7 @@ from greeks_engine import (
     update_hedger_config,
     list_hedge_events,
 )
-
+from auto_hedger import auto_hedger
 
 
 
@@ -95,11 +95,14 @@ async def lifespan(app: FastAPI):
         pass
 
     reconcile_task = asyncio.create_task(periodic_reconciler_loop(60))
+    auto_hedger.start()
     yield
+    auto_hedger.stop()
     reconcile_task.cancel()
     strategy_engine.pause_all("Server shutdown")
     market_data.stop()
     log_audit_event("SYSTEM_SHUTDOWN", "FastAPI server shutting down.")
+
 
 
 
@@ -532,6 +535,19 @@ def api_update_hedger_config(payload: HedgerConfigUpdate):
 @app.get("/api/hedger/events")
 def api_list_hedge_events(mode: str | None = None, limit: int = 30):
     return {"events": list_hedge_events(mode=mode, limit=limit)}
+
+@app.get("/api/hedger/status")
+def api_hedger_status():
+    return auto_hedger.status()
+
+
+@app.post("/api/hedger/evaluate")
+def api_hedger_evaluate():
+    try:
+        return auto_hedger.evaluate_once(force=True)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"AutoHedger evaluation failed: {str(e)}")
+
 
 
 # --- Instrument Master Endpoints ---
