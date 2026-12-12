@@ -15,7 +15,7 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
   const [error, setError] = useState('');
   const [reconcileResult, setReconcileResult] = useState(null);
   const [reconciling, setReconciling] = useState(false);
-
+  const [showClosedPositions, setShowClosedPositions] = useState(false);
   // Quick Order Ticket state
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
@@ -613,73 +613,102 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
         <section className="panel">
           <div className="panel-header">
             <h3>Positions ({dashboard.trading_mode})</h3>
-            <button type="button" className="btn-logout" onClick={fetchDashboard}>
-              Refresh
-            </button>
-          </div>
-          {positions.length === 0 ? (
-            <p className="subtitle">
-              No {dashboard.trading_mode} positions recorded yet.
-            </p>
-          ) : (
-            <div className="table-wrapper">
-              <table className="signals-table">
-                <thead>
-                  <tr>
-                    <th>Symbol</th>
-                    <th>Prod</th>
-                    <th className="num">Qty</th>
-                    <th className="num">Avg</th>
-                    <th className="num">LTP</th>
-                    <th className="num">Total P&L</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {positions.map((pos) => {
-                    const liveTick = ticks[String(pos.instrument_token)];
-                    const ltp = liveTick ? Number(liveTick.ltp) : Number(pos.ltp);
-                    const unrealized =
-                      pos.net_qty !== 0
-                        ? (ltp - Number(pos.avg_price)) * Number(pos.net_qty)
-                        : 0;
-                    const totalPnl = Number(pos.realized_pnl) + unrealized;
-
-                    return (
-                      <tr key={pos.id}>
-                        <td className="ticker-cell">
-                          {pos.tradingsymbol}{' '}
-                          <span className="sub-tag">{pos.exchange}</span>
-                        </td>
-                        <td>{pos.product}</td>
-                        <td
-                          className={`num ${
-                            pos.net_qty > 0
-                              ? 'pos-text'
-                              : pos.net_qty < 0
-                              ? 'neg-text'
-                              : ''
-                          }`}
-                        >
-                          {pos.net_qty}
-                        </td>
-                        <td className="num">₹{Number(pos.avg_price).toFixed(2)}</td>
-                        <td className="num">₹{ltp.toFixed(2)}</td>
-                        <td
-                          className={`num ${
-                            totalPnl >= 0 ? 'pos-text' : 'neg-text'
-                          }`}
-                        >
-                          <strong>
-                            {totalPnl >= 0 ? '+' : ''}₹{totalPnl.toFixed(2)}
-                          </strong>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.35rem',
+                  fontSize: '0.8rem',
+                  color: 'var(--text-secondary)',
+                  cursor: 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={showClosedPositions}
+                  onChange={(e) => setShowClosedPositions(e.target.checked)}
+                />
+                Show closed (0 qty)
+              </label>
+              <button type="button" className="btn-logout" onClick={fetchDashboard}>
+                Refresh
+              </button>
             </div>
-          )}
+          </div>
+          {(() => {
+            const visiblePositions = showClosedPositions
+              ? positions
+              : positions.filter((p) => Number(p.net_qty) !== 0);
+
+            if (visiblePositions.length === 0) {
+              return (
+                <p className="subtitle">
+                  No open {dashboard.trading_mode} positions.
+                </p>
+              );
+            }
+
+            return (
+              <div className="table-wrapper">
+                <table className="signals-table">
+                  <thead>
+                    <tr>
+                      <th>Symbol</th>
+                      <th>Prod</th>
+                      <th className="num">Qty</th>
+                      <th className="num">Avg</th>
+                      <th className="num">LTP</th>
+                      <th className="num">Total P&amp;L</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visiblePositions.map((pos) => {
+                      const liveTick = ticks[String(pos.instrument_token)];
+                      const ltp = liveTick ? Number(liveTick.ltp) : Number(pos.ltp);
+                      const unrealized =
+                        pos.net_qty !== 0
+                          ? (ltp - Number(pos.avg_price)) * Number(pos.net_qty)
+                          : 0;
+                      const totalPnl = Number(pos.realized_pnl) + unrealized;
+
+                      return (
+                        <tr key={pos.id}>
+                          <td className="ticker-cell">
+                            {pos.tradingsymbol}{' '}
+                            <span className="sub-tag">{pos.exchange}</span>
+                          </td>
+                          <td>{pos.product}</td>
+                          <td
+                            className={`num ${
+                              pos.net_qty > 0
+                                ? 'pos-text'
+                                : pos.net_qty < 0
+                                ? 'neg-text'
+                                : ''
+                            }`}
+                          >
+                            {pos.net_qty}
+                          </td>
+                          <td className="num">₹{Number(pos.avg_price).toFixed(2)}</td>
+                          <td className="num">₹{ltp.toFixed(2)}</td>
+                          <td
+                            className={`num ${
+                              totalPnl >= 0 ? 'pos-text' : 'neg-text'
+                            }`}
+                          >
+                            <strong>
+                              {totalPnl >= 0 ? '+' : ''}₹{totalPnl.toFixed(2)}
+                            </strong>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            );
+          })()}
         </section>
       </div>
 
@@ -698,6 +727,7 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
               <table className="signals-table">
                 <thead>
                   <tr>
+                    <th>Time</th>
                     <th>Symbol</th>
                     <th>Side</th>
                     <th className="num">Qty</th>
@@ -708,6 +738,15 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
                 <tbody>
                   {orders.map((ord) => (
                     <tr key={ord.client_order_id}>
+                      <td style={{ color: 'var(--text-secondary)', fontSize: '0.8rem', whiteSpace: 'nowrap' }}>
+                        {ord.created_at
+                          ? new Date(ord.created_at).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit',
+                            })
+                          : '—'}
+                      </td>
                       <td className="ticker-cell">{ord.tradingsymbol}</td>
                       <td
                         className={

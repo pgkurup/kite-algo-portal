@@ -62,19 +62,20 @@ def _apply_fill_to_position(
     fill_qty: int,
     fill_price: float,
 ):
-    """Updates net_qty, weighted avg_price, and realized_pnl on fill."""
+    """Updates net_qty, weighted avg_price, and realized_pnl on fill across all strategies."""
     signed_qty = fill_qty if transaction_type == "BUY" else -fill_qty
     now = utc_now()
 
-    row = conn.execute(
+    rows = conn.execute(
         """
         SELECT * FROM positions
-        WHERE mode = ? AND strategy_id = ? AND exchange = ? AND tradingsymbol = ? AND product = ?
+        WHERE mode = ? AND exchange = ? AND tradingsymbol = ? AND product = ?
+        ORDER BY id ASC
         """,
-        (mode, strategy_id, exchange, tradingsymbol, product),
-    ).fetchone()
+        (mode, exchange, tradingsymbol, product),
+    ).fetchall()
 
-    if not row:
+    if not rows:
         conn.execute(
             """
             INSERT INTO positions (
@@ -96,17 +97,25 @@ def _apply_fill_to_position(
         )
         return
 
-    old_qty = int(row["net_qty"])
-    old_avg = float(row["avg_price"])
-    realized = float(row["realized_pnl"])
+    # Consolidate if legacy duplicate rows exist for the same contract/product
+    primary = dict(rows[0])
+    old_qty = sum(int(r["net_qty"]) for r in rows)
+    realized = sum(float(r["realized_pnl"]) for r in rows)
+    old_avg = float(primary["avg_price"])
+
+    if len(rows) > 1:
+        extra_ids = [r["id"] for r in rows[1:]]
+        conn.execute(
+            f"DELETE FROM positions WHERE id IN ({','.join('?' for _ in extra_ids)})",
+            extra_ids,
+        )
+
     new_qty = old_qty + signed_qty
 
     if old_qty == 0 or (old_qty > 0 and signed_qty > 0) or (old_qty < 0 and signed_qty < 0):
-        # Adding to existing direction
         total_cost = abs(old_qty) * old_avg + abs(signed_qty) * fill_price
         new_avg = total_cost / abs(new_qty) if new_qty != 0 else 0.0
     else:
-        # Reducing or flipping position
         closed_qty = min(abs(old_qty), abs(signed_qty))
         pnl_per_unit = (fill_price - old_avg) if old_qty > 0 else (old_avg - fill_price)
         realized += closed_qty * pnl_per_unit
@@ -123,8 +132,9 @@ def _apply_fill_to_position(
         SET net_qty = ?, avg_price = ?, realized_pnl = ?, updated_at = ?
         WHERE id = ?
         """,
-        (new_qty, new_avg, realized, now, row["id"]),
+        (new_qty, new_avg, realized, now, primary["id"]),
     )
+
 
 
 def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
@@ -364,13 +374,26 @@ def list_orders(mode: str | None = None, limit: int = 50) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def list_positions(mode: str | None = None) -> list[dict]:
+def list_positions(mode: str | None = None, include_closed: bool = True) -> list[dict]:
     active_mode = (mode or get_trading_mode()).upper()
     with db_session() as conn:
         rows = conn.execute(
             """
-            SELECT * FROM positions
+            SELECT
+                MIN(id) AS id,
+                mode,
+                MIN(strategy_id) AS strategy_id,
+                exchange,
+                tradingsymbol,
+                MAX(instrument_token) AS instrument_token,
+                product,
+                SUM(net_qty) AS net_qty,
+                MAX(CASE WHEN net_qty != 0 THEN avg_price ELSE 0 END) AS avg_price,
+                SUM(realized_pnl) AS realized_pnl,
+                MAX(updated_at) AS updated_at
+            FROM positions
             WHERE mode = ?
+            GROUP BY mode, exchange, tradingsymbol, product
             ORDER BY updated_at DESC
             """,
             (active_mode,),
@@ -379,13 +402,19 @@ def list_positions(mode: str | None = None) -> list[dict]:
     enriched = []
     for r in rows:
         item = dict(r)
+        net_qty = int(item["net_qty"] or 0)
+        if not include_closed and net_qty == 0:
+            continue
         tick = market_data.get_tick(int(item["instrument_token"]))
-        ltp = tick["ltp"] if tick else float(item["avg_price"])
-        net_qty = int(item["net_qty"])
-        avg_price = float(item["avg_price"])
+        ltp = tick["ltp"] if tick else float(item["avg_price"] or 0.0)
+        avg_price = float(item["avg_price"] or 0.0)
+        if net_qty == 0:
+            avg_price = 0.0
+            item["avg_price"] = 0.0
         unrealized = (ltp - avg_price) * net_qty if net_qty != 0 else 0.0
         item["ltp"] = round(ltp, 2)
         item["unrealized_pnl"] = round(unrealized, 2)
-        item["total_pnl"] = round(float(item["realized_pnl"]) + unrealized, 2)
+        item["total_pnl"] = round(float(item["realized_pnl"] or 0.0) + unrealized, 2)
         enriched.append(item)
     return enriched
+
