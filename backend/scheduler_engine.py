@@ -265,7 +265,24 @@ class MarketSchedulerEngine:
                 }
                 for p in open_positions
             ]
-            summary = f"Dry-run EOD square-off ({mode}, {target_products}): {len(candidates)} position(s) eligible"
+            pos_list = (
+                ", ".join(
+                    f"{c['tradingsymbol']} ({c['exit_side']} {c['exit_qty']})"
+                    for c in candidates
+                )
+                if candidates
+                else "None (0 open intraday positions)"
+            )
+            summary = (
+                f"Dry-run EOD square-off ({mode}, {','.join(target_products)}): "
+                f"{len(candidates)} position(s) | Positions: {pos_list}"
+            )
+            alert_service.notify_async(
+                event_type="EOD_SQUAREOFF",
+                title="EOD Square-Off (DRY RUN)",
+                message=summary,
+                severity="INFO",
+            )
             return self._record_ops_event(
                 job_name="EOD_SQUAREOFF",
                 trigger_type=f"{trigger_type}_DRY_RUN",
@@ -273,6 +290,7 @@ class MarketSchedulerEngine:
                 summary=summary,
                 details={"mode": mode, "products": target_products, "candidates": candidates},
             )
+
 
         paused = strategy_engine.pause_all(reason=f"EOD Square-Off ({trigger_type})")
         cancelled_orders = []
@@ -349,11 +367,20 @@ class MarketSchedulerEngine:
                 errors.append(f"Square-off {pos['tradingsymbol']} failed: {exc}")
 
         status = "OK" if not errors else "PARTIAL"
+        closed_list = (
+            ", ".join(
+                f"{c['tradingsymbol']} ({c['side']} {c['quantity']})"
+                for c in closed_positions
+            )
+            if closed_positions
+            else "None"
+        )
         summary = (
             f"EOD Square-Off ({mode}, {','.join(target_products)}): "
             f"paused {len(paused)} strategies, cancelled {len(cancelled_orders)} open orders, "
-            f"closed {len(closed_positions)} position(s)"
+            f"closed {len(closed_positions)} position(s) [{closed_list}]"
         )
+
         if errors:
             summary += f" ({len(errors)} error(s))"
 

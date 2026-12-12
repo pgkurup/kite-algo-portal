@@ -176,6 +176,9 @@ export default function OpsControlTab({ apiBase }) {
         text: `Pre-market sync completed (${data.status || 'SUCCESS'}).`,
       });
       await loadAll();
+      setTimeout(() => {
+        loadAll();
+      }, 900);
     } catch (err) {
       setFeedback({ ok: false, text: err.message });
     } finally {
@@ -203,6 +206,9 @@ export default function OpsControlTab({ apiBase }) {
           : `Live EOD Square-Off executed — ${count} position(s) flattened.`,
       });
       await loadAll();
+      setTimeout(() => {
+        loadAll();
+      }, 900);
     } catch (err) {
       setFeedback({ ok: false, text: err.message });
     } finally {
@@ -273,6 +279,9 @@ export default function OpsControlTab({ apiBase }) {
           : `Test alert processed (${result.status || 'CHECK LOGS BELOW'}).`,
       });
       await loadAll();
+      setTimeout(() => {
+        loadAll();
+      }, 900);
     } catch (err) {
       setFeedback({ ok: false, text: err.message });
     } finally {
@@ -340,17 +349,30 @@ export default function OpsControlTab({ apiBase }) {
 
           <div className="info-box">
             <div className="info-label">Last Pre-Market Sync</div>
-            <div className="info-value">{scheduler?.last_premarket_date || 'Pending'}</div>
-            <div className="kpi-sub">Scheduled: {schedForm.premarket_time} IST</div>
+            <div className="info-value">
+              {scheduler?.last_premarket_date ||
+                (!schedForm.enabled || !schedForm.premarket_enabled ? 'Disabled' : 'Pending')}
+            </div>
+            <div className="kpi-sub">
+              {!schedForm.enabled || !schedForm.premarket_enabled
+                ? 'Auto-sync turned off'
+                : `Scheduled: ${schedForm.premarket_time} IST`}
+            </div>
           </div>
 
           <div className="info-box">
             <div className="info-label">Last EOD Square-Off</div>
-            <div className="info-value">{scheduler?.last_eod_date || 'Pending'}</div>
-            <div className="kpi-sub">Scheduled: {schedForm.eod_squareoff_time} IST</div>
+            <div className="info-value">
+              {scheduler?.last_eod_date ||
+                (!schedForm.enabled || !schedForm.eod_squareoff_enabled ? 'Disabled' : 'Pending')}
+            </div>
+            <div className="kpi-sub">
+              {!schedForm.enabled || !schedForm.eod_squareoff_enabled
+                ? 'Auto square-off turned off'
+                : `Scheduled: ${schedForm.eod_squareoff_time} IST`}
+            </div>
           </div>
         </div>
-
         {/* Scheduler Configuration Form */}
         <form onSubmit={handleSaveScheduler}>
           <div className="scanner-controls" style={{ marginBottom: '0.9rem' }}>
