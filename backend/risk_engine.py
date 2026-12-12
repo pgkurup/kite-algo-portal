@@ -121,6 +121,8 @@ def trigger_kill_switch(reason: str = "Manual emergency kill switch triggered", 
         f"KILL SWITCH ACTIVATED ({mode}): {reason}",
         severity="ERROR",
     )
+    from strategy_engine import strategy_engine
+    paused_strategies = strategy_engine.pause_all(reason=f"Kill Switch: {reason}")
 
     cancelled_orders = []
     flattened_positions = []
@@ -240,6 +242,8 @@ def validate_order_risk(
         reason = f"Max Daily Loss breached in {mode}: ₹{pnl_stats['total_pnl']:.2f} <= -₹{abs(max_loss):.2f}"
         update_risk_limits({"kill_switch_active": True, "kill_switch_reason": reason})
         log_audit_event("RISK_DAILY_LOSS_BREACH", reason, severity="ERROR")
+        from strategy_engine import strategy_engine
+        strategy_engine.pause_all(reason=reason)
         raise ValueError(f"Risk Blocked: {reason}")
 
     # Exchange & Symbol allowlists

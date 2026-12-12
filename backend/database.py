@@ -115,6 +115,15 @@ def init_db():
                 metadata_json TEXT,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS strategies (
+                strategy_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                status TEXT NOT NULL DEFAULT 'STOPPED',
+                params_json TEXT NOT NULL DEFAULT '{}',
+                last_error TEXT,
+                updated_at TEXT NOT NULL
+            );
             """
         )
 

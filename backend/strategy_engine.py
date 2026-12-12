@@ -1,0 +1,571 @@
+import json
+import threading
+from abc import ABC, abstractmethod
+from datetime import datetime, timezone
+from typing import Any
+from database import db_session, log_audit_event, utc_now
+from instrument_master import lookup_instrument, get_option_expiries, get_option_chain
+from market_data import market_data
+from oms import OrderRequest, place_order, get_trading_mode
+from risk_engine import get_risk_limits
+
+
+class BaseStrategy(ABC):
+    """
+    Standard interface all automated strategies must implement.
+    Orders placed via submit_signal() automatically carry strategy_id
+    and pass through Phase 2A Pre-Trade Risk Engine checks before OMS execution.
+    """
+
+    strategy_id: str = "BASE_STRATEGY"
+    name: str = "Base Strategy"
+    description: str = ""
+    default_params: dict[str, Any] = {}
+
+    def __init__(self):
+        self.status: str = "STOPPED"  # STOPPED | RUNNING | PAUSED | ERROR
+        self.params: dict[str, Any] = dict(self.default_params)
+        self.last_error: str | None = None
+        self.ticks_processed: int = 0
+        self.signals_emitted: int = 0
+        self.last_signal_at: str | None = None
+        self._candle_buckets: dict[int, dict] = {}
+
+    @abstractmethod
+    def get_subscriptions(self) -> list[int]:
+        """Return instrument_tokens this strategy needs subscribed on KiteTicker."""
+        return []
+
+    def on_start(self) -> None:
+        """Called when strategy transitions to RUNNING."""
+        pass
+
+    def on_stop(self) -> None:
+        """Called when strategy transitions to STOPPED."""
+        pass
+
+    def on_pause(self) -> None:
+        """Called when strategy transitions to PAUSED."""
+        pass
+
+    def on_tick(self, tick: dict) -> None:
+        """Called on every incoming tick for subscribed tokens."""
+        pass
+
+    def on_candle(self, candle: dict) -> None:
+        """Called whenever a 1-minute OHLCV candle closes for a subscribed token."""
+        pass
+
+    def _process_tick_and_candle(self, tick: dict) -> None:
+        self.ticks_processed += 1
+        self.on_tick(tick)
+
+        token = int(tick["instrument_token"])
+        ltp = float(tick.get("ltp") or 0.0)
+        if ltp <= 0:
+            return
+
+        now = datetime.now(timezone.utc)
+        minute_key = now.strftime("%Y-%m-%dT%H:%M")
+        bucket = self._candle_buckets.get(token)
+
+        if bucket is None:
+            self._candle_buckets[token] = {
+                "instrument_token": token,
+                "minute": minute_key,
+                "open": ltp,
+                "high": ltp,
+                "low": ltp,
+                "close": ltp,
+                "volume": int(tick.get("volume") or 0),
+            }
+        elif bucket["minute"] == minute_key:
+            bucket["high"] = max(bucket["high"], ltp)
+            bucket["low"] = min(bucket["low"], ltp)
+            bucket["close"] = ltp
+            bucket["volume"] = int(tick.get("volume") or bucket["volume"])
+        else:
+            closed_candle = dict(bucket)
+            self._candle_buckets[token] = {
+                "instrument_token": token,
+                "minute": minute_key,
+                "open": ltp,
+                "high": ltp,
+                "low": ltp,
+                "close": ltp,
+                "volume": int(tick.get("volume") or 0),
+            }
+            self.on_candle(closed_candle)
+
+    def submit_signal(
+        self,
+        *,
+        exchange: str,
+        tradingsymbol: str,
+        transaction_type: str,
+        quantity: int,
+        order_type: str = "MARKET",
+        product: str = "MIS",
+        price: float = 0.0,
+    ) -> dict:
+        """
+        Routes a strategy trade signal through the Risk Engine + OMS.
+        Blocked immediately if Kill Switch is active or strategy is not RUNNING.
+        """
+        if self.status != "RUNNING":
+            raise ValueError(f"Strategy {self.strategy_id} is {self.status}; order rejected.")
+
+        limits = get_risk_limits()
+        if limits.get("kill_switch_active"):
+            raise ValueError("Kill Switch is active; strategy order blocked.")
+
+        req = OrderRequest(
+            strategy_id=self.strategy_id,
+            exchange=exchange,
+            tradingsymbol=tradingsymbol,
+            transaction_type=transaction_type,
+            quantity=quantity,
+            order_type=order_type,
+            product=product,
+            price=price,
+            mode=get_trading_mode(),
+        )
+        result = place_order(req)
+        self.signals_emitted += 1
+        self.last_signal_at = utc_now()
+        log_audit_event(
+            "STRATEGY_ORDER",
+            f"[{self.strategy_id}] {transaction_type} {quantity} {exchange}:{tradingsymbol} -> {result.get('status')}",
+        )
+        return result
+
+
+# ---------------------------------------------------------------------------
+# Built-In Strategy 1: Equity Intraday Tick Breakout
+# ---------------------------------------------------------------------------
+class EquityTickBreakout(BaseStrategy):
+    strategy_id = "EQUITY_TICK_BREAKOUT"
+    name = "NSE Equity Tick Breakout"
+    description = (
+        "Tracks opening reference price on liquid NSE stocks and enters a momentum "
+        "long/short when price moves beyond threshold_pct, exiting at target_pct or sl_pct."
+    )
+    default_params = {
+        "symbols": ["INFY", "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK"],
+        "quantity": 5,
+        "threshold_pct": 0.6,
+        "target_pct": 1.0,
+        "sl_pct": 0.5,
+        "product": "MIS",
+    }
+
+    def __init__(self):
+        super().__init__()
+        self._token_to_symbol: dict[int, str] = {}
+        self._anchor_price: dict[str, float] = {}
+        self._active_side: dict[str, str] = {}
+        self._entry_price: dict[str, float] = {}
+
+    def get_subscriptions(self) -> list[int]:
+        self._token_to_symbol.clear()
+        tokens = []
+        for sym in self.params.get("symbols", []):
+            inst = lookup_instrument("NSE", sym.strip().upper())
+            if inst:
+                tok = int(inst["instrument_token"])
+                self._token_to_symbol[tok] = inst["tradingsymbol"]
+                tokens.append(tok)
+        return tokens
+
+    def on_start(self) -> None:
+        self._anchor_price.clear()
+        self._active_side.clear()
+        self._entry_price.clear()
+
+    def on_tick(self, tick: dict) -> None:
+        tok = int(tick["instrument_token"])
+        sym = self._token_to_symbol.get(tok)
+        ltp = float(tick.get("ltp") or 0.0)
+        if not sym or ltp <= 0:
+            return
+
+        if sym not in self._anchor_price:
+            self._anchor_price[sym] = ltp
+            return
+
+        qty = int(self.params.get("quantity", 5))
+        product = str(self.params.get("product", "MIS")).upper()
+        threshold = float(self.params.get("threshold_pct", 0.6)) / 100.0
+        target = float(self.params.get("target_pct", 1.0)) / 100.0
+        sl = float(self.params.get("sl_pct", 0.5)) / 100.0
+
+        side = self._active_side.get(sym)
+        if not side:
+            anchor = self._anchor_price[sym]
+            move = (ltp - anchor) / anchor
+            if move >= threshold:
+                self.submit_signal(
+                    exchange="NSE",
+                    tradingsymbol=sym,
+                    transaction_type="BUY",
+                    quantity=qty,
+                    product=product,
+                )
+                self._active_side[sym] = "BUY"
+                self._entry_price[sym] = ltp
+            elif move <= -threshold:
+                self.submit_signal(
+                    exchange="NSE",
+                    tradingsymbol=sym,
+                    transaction_type="SELL",
+                    quantity=qty,
+                    product=product,
+                )
+                self._active_side[sym] = "SELL"
+                self._entry_price[sym] = ltp
+        else:
+            entry = self._entry_price[sym]
+            pnl_pct = ((ltp - entry) / entry) if side == "BUY" else ((entry - ltp) / entry)
+            if pnl_pct >= target or pnl_pct <= -sl:
+                exit_side = "SELL" if side == "BUY" else "BUY"
+                self.submit_signal(
+                    exchange="NSE",
+                    tradingsymbol=sym,
+                    transaction_type=exit_side,
+                    quantity=qty,
+                    product=product,
+                )
+                del self._active_side[sym]
+                del self._entry_price[sym]
+                self._anchor_price[sym] = ltp
+
+
+# ---------------------------------------------------------------------------
+# Built-In Strategy 2: NIFTY 1-Minute Candle Momentum Options Buyer
+# ---------------------------------------------------------------------------
+class NiftyCandleMomentumOptions(BaseStrategy):
+    strategy_id = "NIFTY_1M_MOMENTUM_OPT"
+    name = "NIFTY 1-Min Candle Options Momentum"
+    description = (
+        "Monitors NIFTY 50 1-minute candles; buys ATM weekly CE on strong bullish "
+        "candle breakout or ATM PE on strong bearish candle breakdown."
+    )
+    default_params = {
+        "lots": 1,
+        "min_candle_pts": 18.0,
+        "hold_candles": 3,
+        "product": "NRML",
+    }
+
+    def __init__(self):
+        super().__init__()
+        self._nifty_token: int | None = None
+        self._open_option_symbol: str | None = None
+        self._open_qty: int = 0
+        self._candles_held: int = 0
+
+    def get_subscriptions(self) -> list[int]:
+        inst = lookup_instrument("NSE", "NIFTY 50")
+        if inst:
+            self._nifty_token = int(inst["instrument_token"])
+            return [self._nifty_token]
+        return []
+
+    def on_start(self) -> None:
+        self._open_option_symbol = None
+        self._open_qty = 0
+        self._candles_held = 0
+
+    def _pick_atm_option(self, spot: float, option_type: str) -> dict | None:
+        expiries = get_option_expiries("NIFTY")
+        if not expiries:
+            return None
+        chain = get_option_chain("NIFTY", expiry=expiries[0])
+        candidates = [c for c in chain if c.get("instrument_type") == option_type]
+        if not candidates:
+            return None
+        return min(candidates, key=lambda c: abs(float(c["strike"]) - spot))
+
+    def on_candle(self, candle: dict) -> None:
+        if self._nifty_token and int(candle["instrument_token"]) != self._nifty_token:
+            return
+
+        product = str(self.params.get("product", "NRML")).upper()
+
+        # Manage existing option position hold duration
+        if self._open_option_symbol:
+            self._candles_held += 1
+            if self._candles_held >= int(self.params.get("hold_candles", 3)):
+                self.submit_signal(
+                    exchange="NFO",
+                    tradingsymbol=self._open_option_symbol,
+                    transaction_type="SELL",
+                    quantity=self._open_qty,
+                    product=product,
+                )
+                self._open_option_symbol = None
+                self._open_qty = 0
+                self._candles_held = 0
+            return
+
+        body = float(candle["close"]) - float(candle["open"])
+        min_pts = float(self.params.get("min_candle_pts", 18.0))
+        if abs(body) < min_pts:
+            return
+
+        opt_type = "CE" if body > 0 else "PE"
+        contract = self._pick_atm_option(float(candle["close"]), opt_type)
+        if not contract:
+            return
+
+        lot_size = int(contract.get("lot_size") or 75)
+        qty = lot_size * max(1, int(self.params.get("lots", 1)))
+        market_data.subscribe([int(contract["instrument_token"])])
+
+        self.submit_signal(
+            exchange="NFO",
+            tradingsymbol=contract["tradingsymbol"],
+            transaction_type="BUY",
+            quantity=qty,
+            product=product,
+        )
+        self._open_option_symbol = contract["tradingsymbol"]
+        self._open_qty = qty
+        self._candles_held = 0
+
+
+# ---------------------------------------------------------------------------
+# Strategy Runner & Registry
+# ---------------------------------------------------------------------------
+class StrategyEngine:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._strategies: dict[str, BaseStrategy] = {}
+        self._sub_map: dict[int, set[str]] = {}
+
+    def register(self, strategy: BaseStrategy) -> None:
+        with self._lock:
+            self._strategies[strategy.strategy_id] = strategy
+
+    def initialize(self) -> None:
+        """Registers built-in strategies, restores saved SQLite states, and hooks into MarketDataManager."""
+        if not self._strategies:
+            self.register(EquityTickBreakout())
+            self.register(NiftyCandleMomentumOptions())
+
+        with db_session() as conn:
+            for sid, strat in self._strategies.items():
+                row = conn.execute(
+                    "SELECT * FROM strategies WHERE strategy_id = ?", (sid,)
+                ).fetchone()
+                if not row:
+                    conn.execute(
+                        """
+                        INSERT INTO strategies (strategy_id, name, description, status, params_json, updated_at)
+                        VALUES (?, ?, ?, 'STOPPED', ?, ?)
+                        """,
+                        (sid, strat.name, strat.description, json.dumps(strat.params), utc_now()),
+                    )
+                else:
+                    try:
+                        saved_params = json.loads(row["params_json"] or "{}")
+                        strat.params = {**strat.default_params, **saved_params}
+                    except Exception:
+                        strat.params = dict(strat.default_params)
+
+                    saved_status = str(row["status"] or "STOPPED").upper()
+                    if saved_status == "RUNNING":
+                        if not get_risk_limits().get("kill_switch_active"):
+                            try:
+                                self._activate_strategy_unlocked(strat)
+                            except Exception as exc:
+                                strat.status = "ERROR"
+                                strat.last_error = str(exc)
+                        else:
+                            strat.status = "PAUSED"
+                    elif saved_status in ("PAUSED", "ERROR"):
+                        strat.status = saved_status
+                        strat.last_error = row["last_error"]
+
+        market_data.add_tick_listener(self.on_ticks)
+
+    def _persist(self, strat: BaseStrategy) -> None:
+        with db_session() as conn:
+            conn.execute(
+                """
+                UPDATE strategies
+                SET status = ?, params_json = ?, last_error = ?, updated_at = ?
+                WHERE strategy_id = ?
+                """,
+                (
+                    strat.status,
+                    json.dumps(strat.params),
+                    strat.last_error,
+                    utc_now(),
+                    strat.strategy_id,
+                ),
+            )
+
+    def _rebuild_subscriptions_unlocked(self) -> list[int]:
+        self._sub_map.clear()
+        all_tokens: set[int] = set()
+        for sid, strat in self._strategies.items():
+            if strat.status == "RUNNING":
+                for tok in strat.get_subscriptions():
+                    clean_tok = int(tok)
+                    self._sub_map.setdefault(clean_tok, set()).add(sid)
+                    all_tokens.add(clean_tok)
+        return list(all_tokens)
+
+    def _activate_strategy_unlocked(self, strat: BaseStrategy) -> None:
+        if get_risk_limits().get("kill_switch_active"):
+            raise ValueError("Cannot start strategy while Kill Switch is ACTIVE.")
+        strat.last_error = None
+        strat.on_start()
+        strat.status = "RUNNING"
+        tokens = self._rebuild_subscriptions_unlocked()
+        if tokens:
+            market_data.subscribe(tokens)
+        self._persist(strat)
+
+    def start_strategy(self, strategy_id: str) -> dict:
+        with self._lock:
+            strat = self._strategies.get(strategy_id)
+            if not strat:
+                raise KeyError(f"Unknown strategy: {strategy_id}")
+            self._activate_strategy_unlocked(strat)
+            log_audit_event("STRATEGY_STARTED", f"Strategy {strategy_id} started.")
+            return self.get_strategy(strategy_id)
+
+    def pause_strategy(self, strategy_id: str) -> dict:
+        with self._lock:
+            strat = self._strategies.get(strategy_id)
+            if not strat:
+                raise KeyError(f"Unknown strategy: {strategy_id}")
+            strat.on_pause()
+            strat.status = "PAUSED"
+            self._rebuild_subscriptions_unlocked()
+            self._persist(strat)
+            log_audit_event("STRATEGY_PAUSED", f"Strategy {strategy_id} paused.")
+            return self.get_strategy(strategy_id)
+
+    def stop_strategy(self, strategy_id: str) -> dict:
+        with self._lock:
+            strat = self._strategies.get(strategy_id)
+            if not strat:
+                raise KeyError(f"Unknown strategy: {strategy_id}")
+            strat.on_stop()
+            strat.status = "STOPPED"
+            self._rebuild_subscriptions_unlocked()
+            self._persist(strat)
+            log_audit_event("STRATEGY_STOPPED", f"Strategy {strategy_id} stopped.")
+            return self.get_strategy(strategy_id)
+
+    def pause_all(self, reason: str = "Global halt") -> list[str]:
+        paused = []
+        with self._lock:
+            for sid, strat in self._strategies.items():
+                if strat.status == "RUNNING":
+                    try:
+                        strat.on_pause()
+                    except Exception:
+                        pass
+                    strat.status = "PAUSED"
+                    strat.last_error = reason
+                    self._persist(strat)
+                    paused.append(sid)
+            self._rebuild_subscriptions_unlocked()
+        if paused:
+            log_audit_event("STRATEGIES_HALTED", f"Paused strategies ({reason}): {', '.join(paused)}", severity="WARN")
+        return paused
+
+    def update_params(self, strategy_id: str, new_params: dict[str, Any]) -> dict:
+        with self._lock:
+            strat = self._strategies.get(strategy_id)
+            if not strat:
+                raise KeyError(f"Unknown strategy: {strategy_id}")
+            strat.params.update(new_params)
+            if strat.status == "RUNNING":
+                tokens = self._rebuild_subscriptions_unlocked()
+                if tokens:
+                    market_data.subscribe(tokens)
+            self._persist(strat)
+            log_audit_event("STRATEGY_PARAMS_UPDATED", f"Updated params for {strategy_id}: {json.dumps(strat.params)}")
+            return self.get_strategy(strategy_id)
+
+    def on_ticks(self, updates: dict[int, dict]) -> None:
+        with self._lock:
+            sub_snapshot = {tok: list(sids) for tok, sids in self._sub_map.items()}
+            strats_snapshot = dict(self._strategies)
+
+        for tok, tick in updates.items():
+            sids = sub_snapshot.get(int(tok))
+            if not sids:
+                continue
+            for sid in sids:
+                strat = strats_snapshot.get(sid)
+                if not strat or strat.status != "RUNNING":
+                    continue
+                try:
+                    strat._process_tick_and_candle(tick)
+                except Exception as exc:
+                    with self._lock:
+                        strat.status = "ERROR"
+                        strat.last_error = str(exc)
+                        self._rebuild_subscriptions_unlocked()
+                        self._persist(strat)
+                    log_audit_event(
+                        "STRATEGY_ERROR",
+                        f"Strategy {sid} halted due to runtime error: {exc}",
+                        severity="ERROR",
+                    )
+    def _compute_strategy_pnl(self, strategy_id: str, mode: str) -> dict:
+        with db_session() as conn:
+            rows = conn.execute(
+                "SELECT * FROM positions WHERE mode = ? AND strategy_id = ?",
+                (mode, strategy_id),
+            ).fetchall()
+
+        realized = 0.0
+        unrealized = 0.0
+        open_positions = 0
+        for r in rows:
+            net_qty = int(r["net_qty"])
+            avg_price = float(r["avg_price"])
+            realized += float(r["realized_pnl"])
+            if net_qty != 0:
+                open_positions += 1
+                tick = market_data.get_tick(int(r["instrument_token"]))
+                ltp = float(tick["ltp"]) if tick and tick.get("ltp") else avg_price
+                unrealized += (ltp - avg_price) * net_qty
+
+        return {
+            "realized_pnl": round(realized, 2),
+            "unrealized_pnl": round(unrealized, 2),
+            "total_pnl": round(realized + unrealized, 2),
+            "open_positions": open_positions,
+        }
+
+    def get_strategy(self, strategy_id: str) -> dict:
+        strat = self._strategies.get(strategy_id)
+        if not strat:
+            raise KeyError(f"Unknown strategy: {strategy_id}")
+        mode = get_trading_mode()
+        return {
+            "strategy_id": strat.strategy_id,
+            "name": strat.name,
+            "description": strat.description,
+            "status": strat.status,
+            "params": strat.params,
+            "last_error": strat.last_error,
+            "ticks_processed": strat.ticks_processed,
+            "signals_emitted": strat.signals_emitted,
+            "last_signal_at": strat.last_signal_at,
+            "pnl": self._compute_strategy_pnl(strat.strategy_id, mode),
+        }
+
+    def list_strategies(self) -> list[dict]:
+        return [self.get_strategy(sid) for sid in self._strategies]
+
+
+strategy_engine = StrategyEngine()

@@ -45,6 +45,7 @@ from risk_engine import (
     trigger_kill_switch,
     reset_kill_switch,
 )
+from strategy_engine import strategy_engine
 
 
 
@@ -79,6 +80,7 @@ def _boot_live_services():
 async def lifespan(app: FastAPI):
     init_db()
     market_data.set_event_loop(asyncio.get_running_loop())
+    strategy_engine.initialize()
     log_audit_event("SYSTEM_STARTUP", "FastAPI server started and SQLite initialized.")
 
     try:
@@ -89,6 +91,7 @@ async def lifespan(app: FastAPI):
     reconcile_task = asyncio.create_task(periodic_reconciler_loop(60))
     yield
     reconcile_task.cancel()
+    strategy_engine.pause_all("Server shutdown")
     market_data.stop()
     log_audit_event("SYSTEM_SHUTDOWN", "FastAPI server shutting down.")
 
@@ -444,6 +447,49 @@ def api_dashboard():
         "audit_events": events,
     }
 
+# --- Strategy Engine & Lifecycle Controls ---
+
+class StrategyParamsRequest(BaseModel):
+    params: dict
+
+
+@app.get("/api/strategies")
+def api_list_strategies():
+    return {"strategies": strategy_engine.list_strategies()}
+
+
+@app.post("/api/strategies/{strategy_id}/start")
+def api_start_strategy(strategy_id: str):
+    try:
+        return strategy_engine.start_strategy(strategy_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/strategies/{strategy_id}/pause")
+def api_pause_strategy(strategy_id: str):
+    try:
+        return strategy_engine.pause_strategy(strategy_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.post("/api/strategies/{strategy_id}/stop")
+def api_stop_strategy(strategy_id: str):
+    try:
+        return strategy_engine.stop_strategy(strategy_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.post("/api/strategies/{strategy_id}/params")
+def api_update_strategy_params(strategy_id: str, payload: StrategyParamsRequest):
+    try:
+        return strategy_engine.update_params(strategy_id, payload.params)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 # --- Instrument Master Endpoints ---
 

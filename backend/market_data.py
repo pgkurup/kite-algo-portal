@@ -19,12 +19,16 @@ class MarketDataManager:
         self._ws_clients: set[WebSocket] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._order_update_cb: Callable[[dict], None] | None = None
+        self._tick_listeners: list[Callable[[dict[int, dict]], None]] = []
 
     def set_event_loop(self, loop: asyncio.AbstractEventLoop):
         self._loop = loop
 
     def set_order_update_callback(self, cb: Callable[[dict], None]):
         self._order_update_cb = cb
+    def add_tick_listener(self, cb: Callable[[dict[int, dict]], None]):
+        if cb not in self._tick_listeners:
+            self._tick_listeners.append(cb)
 
     def start(self, api_key: str, access_token: str, default_tokens: list[int] | None = None):
         self.stop()
@@ -68,6 +72,16 @@ class MarketDataManager:
                     }
                     self.latest_ticks[token] = entry
                     updates[token] = entry
+            if updates and self._tick_listeners:
+                for listener in list(self._tick_listeners):
+                    try:
+                        listener(updates)
+                    except Exception as exc:
+                        log_audit_event(
+                            "TICK_LISTENER_ERROR",
+                            f"Strategy tick dispatch error: {exc}",
+                            severity="ERROR",
+                        )
 
             if updates and self._loop and self._ws_clients:
                 asyncio.run_coroutine_threadsafe(
