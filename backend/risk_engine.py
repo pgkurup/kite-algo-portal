@@ -13,6 +13,7 @@ DEFAULT_RISK_LIMITS = {
     "max_order_value": 500000.0,       # Hard cap on single-order notional value (₹)
     "allowed_exchanges": ["NSE", "NFO"],
     "symbol_allowlist": [],            # Empty list = all symbols allowed
+    "flatten_options_on_kill_switch": False,  # False = keep NFO CE/PE positions open on Kill Switch
     "kill_switch_active": False,
     "kill_switch_reason": "",
 }
@@ -25,6 +26,8 @@ class RiskLimitsUpdate(BaseModel):
     max_order_value: float | None = None
     allowed_exchanges: list[str] | None = None
     symbol_allowlist: list[str] | None = None
+    flatten_options_on_kill_switch: bool | None = None
+
 
 
 def get_risk_limits() -> dict:
@@ -217,6 +220,34 @@ def trigger_kill_switch(reason: str = "Manual emergency kill switch triggered", 
         "errors": errors,
     }
 
+
+def check_daily_loss_guardrail(flatten: bool = True) -> dict | None:
+    """
+    Continuously evaluates live + realized daily P&L against max_daily_loss.
+    If breached and kill switch is not yet active, triggers full kill switch
+    (pauses all strategies, cancels open orders, and flattens open positions).
+    """
+    from oms import get_trading_mode
+
+    limits = get_risk_limits()
+    if limits.get("kill_switch_active"):
+        return None
+
+    max_loss = float(limits.get("max_daily_loss", 10000.0))
+    if max_loss <= 0:
+        return None
+
+    mode = get_trading_mode()
+    pnl_stats = compute_daily_pnl(mode)
+
+    if pnl_stats["total_pnl"] <= -abs(max_loss):
+        reason = (
+            f"Auto Kill Switch: Max Daily Loss breached in {mode} "
+            f"(₹{pnl_stats['total_pnl']:,.2f} <= -₹{abs(max_loss):,.2f})"
+        )
+        return trigger_kill_switch(reason=reason, flatten=flatten)
+
+    return None
 
 def validate_order_risk(
     *,

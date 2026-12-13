@@ -11,7 +11,9 @@ export default function StrategiesTab({ apiBase }) {
     max_order_value: '',
     allowed_exchanges: '',
     symbol_allowlist: '',
+    flatten_options_on_kill_switch: false,
   });
+
 
   const [strategies, setStrategies] = useState([]);
   const [editingParams, setEditingParams] = useState({});
@@ -54,6 +56,9 @@ export default function StrategiesTab({ apiBase }) {
               max_order_value: riskData.limits.max_order_value ?? 500000,
               allowed_exchanges: (riskData.limits.allowed_exchanges || []).join(', '),
               symbol_allowlist: (riskData.limits.symbol_allowlist || []).join(', '),
+              flatten_options_on_kill_switch: Boolean(
+                riskData.limits.flatten_options_on_kill_switch ?? false
+              ),
             });
           }
         }
@@ -94,7 +99,9 @@ export default function StrategiesTab({ apiBase }) {
           .split(',')
           .map((s) => s.trim().toUpperCase())
           .filter(Boolean),
+        flatten_options_on_kill_switch: Boolean(limitsForm.flatten_options_on_kill_switch),
       };
+
 
       const res = await fetch(`${apiBase}/risk/limits`, {
         method: 'POST',
@@ -487,11 +494,35 @@ export default function StrategiesTab({ apiBase }) {
             </div>
           </div>
 
-          <div style={{ marginTop: '1rem', display: 'flex', justifyContent: 'flex-end' }}>
+          <div
+            style={{
+              marginTop: '1rem',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '0.75rem',
+            }}
+          >
+            <label className="flatten-check">
+              <input
+                type="checkbox"
+                checked={Boolean(limitsForm.flatten_options_on_kill_switch)}
+                onChange={(e) =>
+                  setLimitsForm({
+                    ...limitsForm,
+                    flatten_options_on_kill_switch: e.target.checked,
+                  })
+                }
+              />
+              Flatten open NFO Options (CE/PE) when Kill Switch triggers
+            </label>
+
             <button type="submit" className="btn-generate" disabled={busyAction === 'save_limits'}>
               {busyAction === 'save_limits' ? 'Saving Limits...' : 'Save Risk Limits'}
             </button>
           </div>
+
         </form>
       </section>
 

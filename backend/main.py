@@ -57,7 +57,7 @@ from recovery_engine import recovery_engine
 from backtester import backtest_engine, BacktestRequest
 from scheduler_engine import scheduler_engine
 from alert_service import alert_service
-
+from risk_engine import check_daily_loss_guardrail
 
 
 
@@ -85,6 +85,13 @@ def _boot_live_services():
         reconcile_broker_state()
     except Exception:
         pass
+async def periodic_risk_watchdog_loop(interval_seconds: int = 2):
+    while True:
+        try:
+            await asyncio.to_thread(check_daily_loss_guardrail, True)
+        except Exception as exc:
+            log_audit_event("RISK_WATCHDOG_ERROR", f"Risk watchdog error: {exc}", severity="ERROR")
+        await asyncio.sleep(interval_seconds)
 
 
 @asynccontextmanager
@@ -102,11 +109,13 @@ async def lifespan(app: FastAPI):
         pass
 
     reconcile_task = asyncio.create_task(periodic_reconciler_loop(60))
+    risk_watchdog_task = asyncio.create_task(periodic_risk_watchdog_loop(2))
     auto_hedger.start()
     scheduler_engine.start()
     yield
     scheduler_engine.stop()
     auto_hedger.stop()
+    risk_watchdog_task.cancel()
     reconcile_task.cancel()
     strategy_engine.pause_all("Server shutdown")
     market_data.stop()
