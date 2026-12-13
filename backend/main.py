@@ -373,17 +373,19 @@ def api_set_mode(payload: TradingModeRequest):
             paused_strategies = strategy_engine.pause_all(
                 reason=f"Trading mode switched from {prev_mode} to {mode}"
             )
-
-        if mode == "LIVE" and prev_mode != "LIVE":
             cfg = get_hedger_config()
             if cfg.get("enabled"):
                 update_hedger_config({"enabled": False})
                 hedger_auto_paused = True
-                log_audit_event(
-                    "AUTO_HEDGER_AUTO_PAUSED",
-                    "AutoHedger automatically paused when switching from PAPER to LIVE mode.",
+                msg = f"AutoHedger automatically paused when switching from {prev_mode} to {mode} mode."
+                log_audit_event("AUTO_HEDGER_AUTO_PAUSED", msg, severity="WARN")
+                alert_service.notify_async(
+                    event_type="AUTO_HEDGER",
+                    title=f"AutoHedger Turned OFF ({mode})",
+                    message=msg,
                     severity="WARN",
                 )
+
 
         return {
             "trading_mode": mode,
@@ -613,10 +615,27 @@ def api_get_hedger_config():
 @app.post("/api/hedger/config")
 def api_update_hedger_config(payload: HedgerConfigUpdate):
     try:
-        updated = update_hedger_config(payload.model_dump(exclude_none=True))
+        prev_cfg = get_hedger_config()
+        patch = payload.model_dump(exclude_none=True)
+        updated = update_hedger_config(patch)
+
+        if "enabled" in patch and bool(prev_cfg.get("enabled")) != bool(updated.get("enabled")):
+            state_str = "ON" if updated.get("enabled") else "OFF"
+            active_mode = get_trading_mode()
+            severity = "WARN" if state_str == "OFF" else "INFO"
+            msg = f"[{active_mode}] AutoHedger was turned {state_str}."
+            log_audit_event(f"AUTO_HEDGER_TURNED_{state_str}", msg, severity=severity)
+            alert_service.notify_async(
+                event_type="AUTO_HEDGER",
+                title=f"AutoHedger Turned {state_str} ({active_mode})",
+                message=msg,
+                severity=severity,
+            )
+
         return {"config": updated}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
 
 
 @app.get("/api/hedger/events")
