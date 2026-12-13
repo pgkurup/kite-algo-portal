@@ -84,6 +84,7 @@ useEffect(() => {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed to toggle AutoHedger');
       setConfigForm(data.config || { ...configForm, enabled: nextEnabled });
+      if (nextEnabled) setManualOverride(false);
       setFeedback({
         type: 'ok',
         text: `AutoHedger ${nextEnabled ? 'ENABLED' : 'DISABLED'}.`,
@@ -203,27 +204,36 @@ useEffect(() => {
         </div>
 
         <div className="mode-controls">
-          <div className="mode-switch">
-          <button
-            type="button"
-            className={mode === 'PAPER' ? 'active-paper' : ''}
-            onClick={() => {
-              setManualOverride(true);
-              setMode('PAPER');
-            }}
+          <div className="mode-switch"
+            title={
+              isEnabled
+                ? 'Pause AutoHedger first before switching PAPER / LIVE view'
+                : 'Switch PAPER / LIVE exposure view'
+            }
+            style={isEnabled ? { opacity: 0.6, cursor: 'not-allowed' } : undefined}
           >
-            PAPER
-          </button>
-          <button
-            type="button"
-            className={mode === 'LIVE' ? 'active-live' : ''}
-            onClick={() => {
-              setManualOverride(true);
-              setMode('LIVE');
-            }}
-          >
-            LIVE
-          </button>
+       <button
+         type="button"
+         className={mode === 'PAPER' ? 'active-paper' : ''}
+         disabled={isEnabled}
+         onClick={() => {
+           setManualOverride(true);
+           setMode('PAPER');
+         }}
+       >
+         PAPER
+       </button>
+       <button
+         type="button"
+         className={mode === 'LIVE' ? 'active-live' : ''}
+         disabled={isEnabled}
+         onClick={() => {
+           setManualOverride(true);
+           setMode('LIVE');
+         }}
+       >
+         LIVE
+       </button>
           </div>
 
           <button

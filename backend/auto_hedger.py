@@ -56,6 +56,7 @@ class AutoHedgerWorker:
         return {
             "worker_alive": bool(self._thread and self._thread.is_alive()),
             "enabled": cfg["enabled"],
+            "trading_mode": get_trading_mode(),
             "poll_interval_seconds": self.poll_interval,
             "cycles_completed": self._cycles_completed,
             "last_run_at": self._last_run_at,
