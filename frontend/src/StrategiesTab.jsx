@@ -170,7 +170,7 @@ export default function StrategiesTab({ apiBase }) {
     }
   };
 
-  const handleStrategyAction = async (strategyId, action) => {
+  const handleStrategyAction = async (strategyId, action, prevStatus) => {
     setBusyAction(`${strategyId}:${action}`);
     setFeedback(null);
 
@@ -181,7 +181,19 @@ export default function StrategiesTab({ apiBase }) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || `Failed to ${action} strategy`);
 
-      showFeedback('ok', `${strategyId} → ${data.status}`);
+      const verb =
+        action === 'start'
+          ? prevStatus === 'PAUSED'
+            ? 'RESUMED'
+            : 'STARTED'
+          : action === 'pause'
+          ? 'PAUSED'
+          : 'STOPPED';
+      const modeTag = data.mode ? ` [${data.mode}]` : '';
+      showFeedback(
+        action === 'start' ? 'ok' : 'err',
+        `Alert: ${data.name || strategyId}${modeTag} ${verb}.`
+      );
       await loadAll(false);
     } catch (err) {
       showFeedback('err', err.message);
@@ -189,6 +201,7 @@ export default function StrategiesTab({ apiBase }) {
       setBusyAction('');
     }
   };
+
 
   const openParamEditor = (strat) => {
     setEditingParams((prev) => ({ ...prev, [strat.strategy_id]: true }));
@@ -552,9 +565,18 @@ export default function StrategiesTab({ apiBase }) {
               <div key={strat.strategy_id} className="strategy-card">
                 <div className="strategy-card-top">
                   <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
                       <strong>{strat.name || strat.strategy_id}</strong>
                       <span className={`status-pill ${statusClass}`}>{strat.status}</span>
+                      {strat.mode && (
+                        <span
+                          className={`status-pill ${
+                            strat.mode === 'LIVE' ? 'st-rejected' : 'st-open'
+                          }`}
+                        >
+                          {strat.mode}
+                        </span>
+                      )}
                     </div>
                     <div className="kpi-sub">
                       ID: {strat.strategy_id} · {strat.description}
@@ -566,10 +588,19 @@ export default function StrategiesTab({ apiBase }) {
                       <button
                         type="button"
                         className="btn-strat-start"
-                        onClick={() => handleStrategyAction(strat.strategy_id, 'start')}
-                        disabled={killActive || busyAction !== ''}
+                        onClick={() => handleStrategyAction(strat.strategy_id, 'start', strat.status)}
+                        disabled={
+                          killActive ||
+                          busyAction !== '' ||
+                          (strat.status === 'PAUSED' && strat.mode && strat.mode !== tradingMode)
+                        }
+                        title={
+                          strat.status === 'PAUSED' && strat.mode && strat.mode !== tradingMode
+                            ? `Paused in ${strat.mode} mode — click Stop first to start fresh in ${tradingMode}`
+                            : ''
+                        }
                       >
-                        Start
+                        {strat.status === 'PAUSED' ? 'Resume' : 'Start'}
                       </button>
                     )}
 
@@ -577,7 +608,7 @@ export default function StrategiesTab({ apiBase }) {
                       <button
                         type="button"
                         className="btn-strat-pause"
-                        onClick={() => handleStrategyAction(strat.strategy_id, 'pause')}
+                        onClick={() => handleStrategyAction(strat.strategy_id, 'pause', strat.status)}
                         disabled={busyAction !== ''}
                       >
                         Pause
@@ -588,7 +619,7 @@ export default function StrategiesTab({ apiBase }) {
                       <button
                         type="button"
                         className="btn-strat-stop"
-                        onClick={() => handleStrategyAction(strat.strategy_id, 'stop')}
+                        onClick={() => handleStrategyAction(strat.strategy_id, 'stop', strat.status)}
                         disabled={busyAction !== ''}
                       >
                         Stop
@@ -607,7 +638,6 @@ export default function StrategiesTab({ apiBase }) {
                     )}
                   </div>
                 </div>
-
                 <div className="strategy-metrics">
                   <span>
                     Ticks Processed: <strong>{strat.ticks_processed ?? 0}</strong>

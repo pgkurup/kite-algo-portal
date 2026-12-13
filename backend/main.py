@@ -367,6 +367,13 @@ def api_set_mode(payload: TradingModeRequest):
         mode = set_trading_mode(payload.mode)
 
         hedger_auto_paused = False
+        paused_strategies = []
+
+        if prev_mode != mode:
+            paused_strategies = strategy_engine.pause_all(
+                reason=f"Trading mode switched from {prev_mode} to {mode}"
+            )
+
         if mode == "LIVE" and prev_mode != "LIVE":
             cfg = get_hedger_config()
             if cfg.get("enabled"):
@@ -381,9 +388,11 @@ def api_set_mode(payload: TradingModeRequest):
         return {
             "trading_mode": mode,
             "hedger_auto_paused": hedger_auto_paused,
+            "paused_strategies": paused_strategies,
         }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
 
 
 @app.post("/api/orders")

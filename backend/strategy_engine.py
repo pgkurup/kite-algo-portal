@@ -8,6 +8,10 @@ from instrument_master import lookup_instrument, get_option_expiries, get_option
 from market_data import market_data
 from oms import OrderRequest, place_order, get_trading_mode
 from risk_engine import get_risk_limits
+from oms import get_trading_mode
+from database import log_audit_event
+from alert_service import alert_service
+
 
 
 class BaseStrategy(ABC):
@@ -24,12 +28,14 @@ class BaseStrategy(ABC):
 
     def __init__(self):
         self.status: str = "STOPPED"  # STOPPED | RUNNING | PAUSED | ERROR
+        self.mode: str | None = None   # PAPER | LIVE | None when STOPPED
         self.params: dict[str, Any] = dict(self.default_params)
         self.last_error: str | None = None
         self.ticks_processed: int = 0
         self.signals_emitted: int = 0
         self.last_signal_at: str | None = None
         self._candle_buckets: dict[int, dict] = {}
+
 
     @abstractmethod
     def get_subscriptions(self) -> list[int]:
@@ -115,6 +121,7 @@ class BaseStrategy(ABC):
         if self.status != "RUNNING":
             raise ValueError(f"Strategy {self.strategy_id} is {self.status}; order rejected.")
 
+        active_mode = self.mode or get_trading_mode()
         limits = get_risk_limits()
         if limits.get("kill_switch_active"):
             raise ValueError("Kill Switch is active; strategy order blocked.")
@@ -128,8 +135,9 @@ class BaseStrategy(ABC):
             order_type=order_type,
             product=product,
             price=price,
-            mode=get_trading_mode(),
+            mode=active_mode,
         )
+
         result = place_order(req)
         self.signals_emitted += 1
         self.last_signal_at = utc_now()
@@ -377,15 +385,19 @@ class StrategyEngine:
                     if saved_status == "RUNNING":
                         if not get_risk_limits().get("kill_switch_active"):
                             try:
+                                strat.mode = get_trading_mode()
                                 self._activate_strategy_unlocked(strat)
                             except Exception as exc:
                                 strat.status = "ERROR"
                                 strat.last_error = str(exc)
                         else:
                             strat.status = "PAUSED"
+                            strat.mode = get_trading_mode()
                     elif saved_status in ("PAUSED", "ERROR"):
                         strat.status = saved_status
+                        strat.mode = get_trading_mode() if saved_status == "PAUSED" else None
                         strat.last_error = row["last_error"]
+
 
         market_data.add_tick_listener(self.on_ticks)
 
@@ -418,10 +430,19 @@ class StrategyEngine:
         return list(all_tokens)
 
     def _activate_strategy_unlocked(self, strat: BaseStrategy) -> None:
+        current_mode = get_trading_mode()
+        if strat.status == "PAUSED" and strat.mode and strat.mode != current_mode:
+            raise ValueError(
+                f"Strategy is paused in {strat.mode} mode. Click Stop first to start fresh in {current_mode} mode."
+            )
         if get_risk_limits().get("kill_switch_active"):
             raise ValueError("Cannot start strategy while Kill Switch is ACTIVE.")
+
+        if strat.status != "PAUSED" or not strat.mode:
+            strat.mode = current_mode
+            strat.on_start()
+
         strat.last_error = None
-        strat.on_start()
         strat.status = "RUNNING"
         tokens = self._rebuild_subscriptions_unlocked()
         if tokens:
@@ -433,11 +454,22 @@ class StrategyEngine:
             strat = self._strategies.get(strategy_id)
             if not strat:
                 raise KeyError(f"Unknown strategy: {strategy_id}")
+            was_paused = strat.status == "PAUSED"
             self._activate_strategy_unlocked(strat)
-            log_audit_event("STRATEGY_STARTED", f"Strategy {strategy_id} started.")
+            event_type = "STRATEGY_RESUMED" if was_paused else "STRATEGY_STARTED"
+            action_word = "resumed" if was_paused else "started"
+            msg = f"Strategy '{strat.name}' ({strategy_id}) {action_word} in {strat.mode} mode."
+            log_audit_event(event_type, msg, severity="INFO")
+            alert_service.dispatch_sync(
+                event_type=event_type,
+                title=f"Strategy {action_word.title()} [{strat.mode}]",
+                message=msg,
+                severity="INFO",
+                force=True,
+            )
             return self.get_strategy(strategy_id)
 
-    def pause_strategy(self, strategy_id: str) -> dict:
+    def pause_strategy(self, strategy_id: str, reason: str = "Manual pause") -> dict:
         with self._lock:
             strat = self._strategies.get(strategy_id)
             if not strat:
@@ -446,19 +478,39 @@ class StrategyEngine:
             strat.status = "PAUSED"
             self._rebuild_subscriptions_unlocked()
             self._persist(strat)
-            log_audit_event("STRATEGY_PAUSED", f"Strategy {strategy_id} paused.")
+            mode_label = strat.mode or get_trading_mode()
+            msg = f"Strategy '{strat.name}' ({strategy_id}) [{mode_label}] PAUSED. Reason: {reason}"
+            log_audit_event("STRATEGY_PAUSED", msg, severity="WARN")
+            alert_service.dispatch_sync(
+                event_type="STRATEGY_PAUSED",
+                title=f"Strategy Paused [{mode_label}]",
+                message=msg,
+                severity="WARN",
+                force=True,
+            )
             return self.get_strategy(strategy_id)
 
-    def stop_strategy(self, strategy_id: str) -> dict:
+    def stop_strategy(self, strategy_id: str, reason: str = "Manual stop") -> dict:
         with self._lock:
             strat = self._strategies.get(strategy_id)
             if not strat:
                 raise KeyError(f"Unknown strategy: {strategy_id}")
+            prev_mode = strat.mode or get_trading_mode()
             strat.on_stop()
             strat.status = "STOPPED"
+            strat.mode = None
+            strat.last_error = None
             self._rebuild_subscriptions_unlocked()
             self._persist(strat)
-            log_audit_event("STRATEGY_STOPPED", f"Strategy {strategy_id} stopped.")
+            msg = f"Strategy '{strat.name}' ({strategy_id}) [{prev_mode}] STOPPED. Reason: {reason}"
+            log_audit_event("STRATEGY_STOPPED", msg, severity="WARN")
+            alert_service.dispatch_sync(
+                event_type="STRATEGY_STOPPED",
+                title=f"Strategy Stopped [{prev_mode}]",
+                message=msg,
+                severity="WARN",
+                force=True,
+            )
             return self.get_strategy(strategy_id)
 
     def pause_all(self, reason: str = "Global halt") -> list[str]:
@@ -473,10 +525,18 @@ class StrategyEngine:
                     strat.status = "PAUSED"
                     strat.last_error = reason
                     self._persist(strat)
-                    paused.append(sid)
+                    paused.append(f"{strat.name} ({sid}) [{strat.mode or 'UNKNOWN'}]")
             self._rebuild_subscriptions_unlocked()
         if paused:
-            log_audit_event("STRATEGIES_HALTED", f"Paused strategies ({reason}): {', '.join(paused)}", severity="WARN")
+            msg = f"Auto-paused {len(paused)} strategy(ies): {', '.join(paused)}. Reason: {reason}"
+            log_audit_event("STRATEGY_PAUSED", msg, severity="WARN")
+            alert_service.dispatch_sync(
+                event_type="STRATEGY_PAUSED",
+                title="Strategies Auto-Paused",
+                message=msg,
+                severity="WARN",
+                force=True,
+            )
         return paused
 
     def update_params(self, strategy_id: str, new_params: dict[str, Any]) -> dict:
@@ -550,19 +610,27 @@ class StrategyEngine:
         strat = self._strategies.get(strategy_id)
         if not strat:
             raise KeyError(f"Unknown strategy: {strategy_id}")
-        mode = get_trading_mode()
+        pnl_mode = strat.mode or get_trading_mode()
+        subscribed = [
+            tok for tok, sids in self._sub_map.items() if strategy_id in sids
+        ]
         return {
             "strategy_id": strat.strategy_id,
             "name": strat.name,
             "description": strat.description,
             "status": strat.status,
+            "mode": strat.mode,
             "params": strat.params,
             "last_error": strat.last_error,
             "ticks_processed": strat.ticks_processed,
             "signals_emitted": strat.signals_emitted,
+            "orders_placed": strat.signals_emitted,
+            "subscribed_tokens": subscribed,
             "last_signal_at": strat.last_signal_at,
-            "pnl": self._compute_strategy_pnl(strat.strategy_id, mode),
+            "pnl": self._compute_strategy_pnl(strat.strategy_id, pnl_mode),
         }
+
+
 
     def list_strategies(self) -> list[dict]:
         return [self.get_strategy(sid) for sid in self._strategies]
