@@ -354,10 +354,27 @@ def api_get_mode():
 @app.post("/api/system/mode")
 def api_set_mode(payload: TradingModeRequest):
     try:
+        prev_mode = get_trading_mode()
         mode = set_trading_mode(payload.mode)
-        return {"trading_mode": mode}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+
+        hedger_auto_paused = False
+        if mode == "LIVE" and prev_mode != "LIVE":
+            cfg = get_hedger_config()
+            if cfg.get("enabled"):
+                update_hedger_config({"enabled": False})
+                hedger_auto_paused = True
+                log_audit_event(
+                    "AUTO_HEDGER_AUTO_PAUSED",
+                    "AutoHedger automatically paused when switching from PAPER to LIVE mode.",
+                    severity="WARN",
+                )
+
+        return {
+            "trading_mode": mode,
+            "hedger_auto_paused": hedger_auto_paused,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/orders")

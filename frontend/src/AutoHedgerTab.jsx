@@ -1,7 +1,26 @@
 import { useState, useEffect, useCallback } from 'react';
 
 export default function AutoHedgerTab({ apiBase }) {
-  const [mode, setMode] = useState('PAPER');
+const [mode, setMode] = useState('PAPER');
+const [manualOverride, setManualOverride] = useState(false);
+
+const syncBackendMode = useCallback(() => {
+  if (manualOverride) return;
+  fetch(`${apiBase}/system/mode`)
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => {
+      const active = d?.trading_mode || d?.mode;
+      if (active) setMode(active);
+    })
+    .catch(() => {});
+}, [apiBase, manualOverride]);
+
+
+useEffect(() => {
+  syncBackendMode();
+}, [syncBackendMode]);
+
+
   const [exposure, setExposure] = useState(null);
   const [status, setStatus] = useState(null);
   const [events, setEvents] = useState([]);
@@ -13,6 +32,7 @@ export default function AutoHedgerTab({ apiBase }) {
   const [feedback, setFeedback] = useState({ type: '', text: '' });
 
   const fetchAll = useCallback(async () => {
+    syncBackendMode();
     try {
       const [expRes, stRes, evRes] = await Promise.all([
         fetch(`${apiBase}/greeks/exposure?mode=${mode}`),
@@ -27,7 +47,11 @@ export default function AutoHedgerTab({ apiBase }) {
       if (stRes.ok) {
         const stData = await stRes.json();
         setStatus(stData);
-        setConfigForm((prev) => prev || stData.config);
+        setConfigForm((prev) =>
+          prev
+            ? { ...prev, enabled: stData.config?.enabled ?? prev.enabled }
+            : stData.config
+        );
       }
       if (evRes.ok) {
         const evData = await evRes.json();
@@ -80,10 +104,10 @@ export default function AutoHedgerTab({ apiBase }) {
     try {
       const payload = {
         ...configForm,
-        max_net_delta_lots: Number(configForm.max_net_delta_lots),
-        target_delta_lots: Number(configForm.target_delta_lots),
-        otm_offset_strikes: Number(configForm.otm_offset_strikes),
-        cooldown_seconds: Number(configForm.cooldown_seconds),
+      max_net_delta_lots: Number(configForm.max_net_delta_lots),
+      target_net_delta_lots: Number(configForm.target_net_delta_lots ?? configForm.target_delta_lots ?? 0.5),
+      hedge_wing_offset_strikes: Number(configForm.hedge_wing_offset_strikes ?? configForm.otm_offset_strikes ?? 4),
+      cooldown_seconds: Number(configForm.cooldown_seconds),
       };
       const res = await fetch(`${apiBase}/hedger/config`, {
         method: 'POST',
@@ -106,7 +130,7 @@ export default function AutoHedgerTab({ apiBase }) {
     setTriggering(true);
     setFeedback({ type: '', text: '' });
     try {
-      const res = await fetch(`${apiBase}/hedger/trigger?mode=${mode}`, {
+      const res = await fetch(`${apiBase}/hedger/evaluate`, {
         method: 'POST',
       });
       const data = await res.json();
@@ -180,20 +204,26 @@ export default function AutoHedgerTab({ apiBase }) {
 
         <div className="mode-controls">
           <div className="mode-switch">
-            <button
-              type="button"
-              className={mode === 'PAPER' ? 'active-paper' : ''}
-              onClick={() => setMode('PAPER')}
-            >
-              PAPER
-            </button>
-            <button
-              type="button"
-              className={mode === 'LIVE' ? 'active-live' : ''}
-              onClick={() => setMode('LIVE')}
-            >
-              LIVE
-            </button>
+          <button
+            type="button"
+            className={mode === 'PAPER' ? 'active-paper' : ''}
+            onClick={() => {
+              setManualOverride(true);
+              setMode('PAPER');
+            }}
+          >
+            PAPER
+          </button>
+          <button
+            type="button"
+            className={mode === 'LIVE' ? 'active-live' : ''}
+            onClick={() => {
+              setManualOverride(true);
+              setMode('LIVE');
+            }}
+          >
+            LIVE
+          </button>
           </div>
 
           <button
@@ -493,9 +523,9 @@ export default function AutoHedgerTab({ apiBase }) {
                   type="number"
                   step="0.1"
                   min="0"
-                  value={configForm.target_delta_lots ?? 0.5}
+                  value={configForm.target_net_delta_lots ?? 0.5}
                   onChange={(e) =>
-                    setConfigForm({ ...configForm, target_delta_lots: e.target.value })
+                    setConfigForm({ ...configForm, target_net_delta_lots: e.target.value })
                   }
                 />
               </div>
@@ -507,13 +537,12 @@ export default function AutoHedgerTab({ apiBase }) {
                   step="1"
                   min="1"
                   max="20"
-                  value={configForm.otm_offset_strikes ?? 4}
+                  value={configForm.hedge_wing_offset_strikes ?? 4}
                   onChange={(e) =>
-                    setConfigForm({ ...configForm, otm_offset_strikes: e.target.value })
+                    setConfigForm({ ...configForm, hedge_wing_offset_strikes: e.target.value })
                   }
                 />
               </div>
-
               <div className="control-item">
                 <label>Hedge Cooldown (Seconds)</label>
                 <input
