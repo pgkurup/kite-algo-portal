@@ -8,7 +8,8 @@ import OpsControlTab from './OpsControlTab.jsx';
 
 
 
-const API_BASE = 'http://localhost:8000/api';
+const API_BASE = import.meta.env.VITE_API_BASE || '/api';
+
 
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);

@@ -2,23 +2,30 @@ services:
   backend:
     build: ./backend
     container_name: kite-backend
+    env_file:
+      - .env
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./backend:/app:Z
+      - ./data:/app/data:Z
     environment:
       - TZ=Asia/Kolkata
+      - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
     command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 
   frontend:
     build: ./frontend
     container_name: kite-frontend
+    env_file:
+      - .env
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     volumes:
       - ./frontend:/app:Z
       - /app/node_modules
     environment:
       - TZ=Asia/Kolkata
+      - VITE_API_BASE=${VITE_API_BASE:-http://localhost:8000/api}
     depends_on:
       - backend
