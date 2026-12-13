@@ -14,6 +14,10 @@ DEFAULT_RISK_LIMITS = {
     "allowed_exchanges": ["NSE", "NFO"],
     "symbol_allowlist": [],            # Empty list = all symbols allowed
     "flatten_options_on_kill_switch": False,  # False = keep NFO CE/PE positions open on Kill Switch
+    "paper_kill_switch_active": False,
+    "paper_kill_switch_reason": "",
+    "live_kill_switch_active": False,
+    "live_kill_switch_reason": "",
     "kill_switch_active": False,
     "kill_switch_reason": "",
 }
@@ -30,22 +34,34 @@ class RiskLimitsUpdate(BaseModel):
 
 
 
-def get_risk_limits() -> dict:
+def _resolve_mode(mode: str | None = None) -> str:
+    if mode:
+        return mode.strip().upper()
+    from oms import get_trading_mode
+    return get_trading_mode()
+
+
+def get_risk_limits(mode: str | None = None) -> dict:
+    active_mode = _resolve_mode(mode)
     with db_session() as conn:
         row = conn.execute(
             "SELECT value FROM system_state WHERE key = 'risk_limits'"
         ).fetchone()
-    if not row:
-        return dict(DEFAULT_RISK_LIMITS)
-    try:
-        stored = json.loads(row["value"])
-        return {**DEFAULT_RISK_LIMITS, **stored}
-    except Exception:
-        return dict(DEFAULT_RISK_LIMITS)
+    merged = dict(DEFAULT_RISK_LIMITS)
+    if row:
+        try:
+            merged.update(json.loads(row["value"]))
+        except Exception:
+            pass
+    prefix = "live" if active_mode == "LIVE" else "paper"
+    merged["kill_switch_active"] = bool(merged.get(f"{prefix}_kill_switch_active", False))
+    merged["kill_switch_reason"] = str(merged.get(f"{prefix}_kill_switch_reason", ""))
+    return merged
 
 
-def update_risk_limits(patch: dict) -> dict:
-    current = get_risk_limits()
+def update_risk_limits(patch: dict, mode: str | None = None) -> dict:
+    active_mode = _resolve_mode(mode)
+    current = get_risk_limits(mode=active_mode)
     for k, v in patch.items():
         if v is not None and k in DEFAULT_RISK_LIMITS:
             if k == "allowed_exchanges":
@@ -54,6 +70,10 @@ def update_risk_limits(patch: dict) -> dict:
                 current[k] = [s.strip().upper() for s in v if s.strip()]
             else:
                 current[k] = v
+
+    prefix = "live" if active_mode == "LIVE" else "paper"
+    current["kill_switch_active"] = bool(current.get(f"{prefix}_kill_switch_active", False))
+    current["kill_switch_reason"] = str(current.get(f"{prefix}_kill_switch_reason", ""))
 
     with db_session() as conn:
         conn.execute(
@@ -67,7 +87,7 @@ def update_risk_limits(patch: dict) -> dict:
             (json.dumps(current), utc_now()),
         )
 
-    log_audit_event("RISK_LIMITS_UPDATED", f"Risk limits updated: {json.dumps(current)}")
+    log_audit_event("RISK_LIMITS_UPDATED", f"Risk limits updated ({active_mode}): {json.dumps(current)}")
     return current
 
 
@@ -105,10 +125,19 @@ def compute_daily_pnl(mode: str) -> dict:
     }
 
 
-def reset_kill_switch() -> dict:
-    updated = update_risk_limits({"kill_switch_active": False, "kill_switch_reason": ""})
-    log_audit_event("KILL_SWITCH_RESET", "Kill switch manually reset; trading re-enabled.", severity="WARN")
+def reset_kill_switch(mode: str | None = None) -> dict:
+    active_mode = _resolve_mode(mode)
+    prefix = "live" if active_mode == "LIVE" else "paper"
+    updated = update_risk_limits(
+        {
+            f"{prefix}_kill_switch_active": False,
+            f"{prefix}_kill_switch_reason": "",
+        },
+        mode=active_mode,
+    )
+    log_audit_event("KILL_SWITCH_RESET", f"Kill switch manually reset for {active_mode}; trading re-enabled.", severity="WARN")
     return updated
+
 
 
 def trigger_kill_switch(reason: str = "Manual emergency kill switch triggered", flatten: bool = True) -> dict:
@@ -116,10 +145,18 @@ def trigger_kill_switch(reason: str = "Manual emergency kill switch triggered", 
     Halts all trading immediately, cancels open LIVE orders, and optionally
     flattens all open positions in the active trading mode.
     """
-    from oms import OrderRequest, place_order, get_trading_mode
+    from oms import OrderRequest, place_order
 
-    mode = get_trading_mode()
-    update_risk_limits({"kill_switch_active": True, "kill_switch_reason": reason})
+    mode = _resolve_mode()
+    prefix = "live" if mode == "LIVE" else "paper"
+    update_risk_limits(
+        {
+            f"{prefix}_kill_switch_active": True,
+            f"{prefix}_kill_switch_reason": reason,
+        },
+        mode=mode,
+    )
+
     log_audit_event(
         "KILL_SWITCH_TRIGGERED",
         f"KILL SWITCH ACTIVATED ({mode}): {reason}",
@@ -179,11 +216,24 @@ def trigger_kill_switch(reason: str = "Manual emergency kill switch triggered", 
             (mode,),
         ).fetchall()
 
+    limits = get_risk_limits(mode=mode)
+    flatten_options = bool(limits.get("flatten_options_on_kill_switch", False))
+    skipped_options = []
+
     # 3. Flatten every open position via bypass_risk=True
     for pos in open_positions:
         net_qty = int(pos["net_qty"])
         if net_qty == 0:
             continue
+
+        sym = str(pos["tradingsymbol"] or "").upper()
+        is_option = str(pos["exchange"] or "").upper() == "NFO" and (
+            sym.endswith("CE") or sym.endswith("PE")
+        )
+        if is_option and not flatten_options:
+            skipped_options.append({"tradingsymbol": sym, "net_qty": net_qty})
+            continue
+
         exit_side = "SELL" if net_qty > 0 else "BUY"
         exit_qty = abs(net_qty)
         try:
@@ -211,14 +261,23 @@ def trigger_kill_switch(reason: str = "Manual emergency kill switch triggered", 
         except Exception as exc:
             errors.append(f"Flatten {pos['tradingsymbol']} failed: {exc}")
 
+    if skipped_options:
+        log_audit_event(
+            "KILL_SWITCH_OPTIONS_SKIPPED",
+            f"[{mode}] Skipped flattening {len(skipped_options)} option position(s): {[o['tradingsymbol'] for o in skipped_options]}",
+            severity="WARN",
+        )
+
     return {
         "status": "halted_and_flattened",
         "mode": mode,
         "reason": reason,
         "cancelled_orders": cancelled_orders,
         "flattened_positions": flattened_positions,
+        "skipped_options": skipped_options,
         "errors": errors,
     }
+
 
 
 def check_daily_loss_guardrail(flatten: bool = True) -> dict | None:
@@ -267,23 +326,32 @@ def validate_order_risk(
     Risk-reducing orders (closing an existing position) bypass entry caps unless
     the Kill Switch is active.
     """
-    limits = get_risk_limits()
+    active_mode = _resolve_mode(mode)
+    limits = get_risk_limits(mode=active_mode)
 
     if limits.get("kill_switch_active"):
         raise ValueError(
-            f"Risk Blocked: Kill Switch is ACTIVE ({limits.get('kill_switch_reason') or 'reset required'})."
+            f"Risk Blocked: {active_mode} Kill Switch is ACTIVE ({limits.get('kill_switch_reason') or 'reset required'})."
         )
 
     # Check Max Daily Loss (auto-trips Kill Switch if breached)
-    pnl_stats = compute_daily_pnl(mode)
+    pnl_stats = compute_daily_pnl(active_mode)
     max_loss = float(limits.get("max_daily_loss", 10000.0))
     if max_loss > 0 and pnl_stats["total_pnl"] <= -abs(max_loss):
-        reason = f"Max Daily Loss breached in {mode}: ₹{pnl_stats['total_pnl']:.2f} <= -₹{abs(max_loss):.2f}"
-        update_risk_limits({"kill_switch_active": True, "kill_switch_reason": reason})
+        reason = f"Max Daily Loss breached in {active_mode}: ₹{pnl_stats['total_pnl']:.2f} <= -₹{abs(max_loss):.2f}"
+        prefix = "live" if active_mode == "LIVE" else "paper"
+        update_risk_limits(
+            {
+                f"{prefix}_kill_switch_active": True,
+                f"{prefix}_kill_switch_reason": reason,
+            },
+            mode=active_mode,
+        )
         log_audit_event("RISK_DAILY_LOSS_BREACH", reason, severity="ERROR")
         from strategy_engine import strategy_engine
         strategy_engine.pause_all(reason=reason)
         raise ValueError(f"Risk Blocked: {reason}")
+
 
     # Exchange & Symbol allowlists
     allowed_exchanges = limits.get("allowed_exchanges") or []
