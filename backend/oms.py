@@ -6,6 +6,10 @@ from auth_service import get_kite_client
 from instrument_master import lookup_instrument
 from market_data import market_data
 from risk_engine import validate_order_risk
+from risk_engine import validate_order_risk
+from alert_service import alert_service
+
+
 
 
 
@@ -264,7 +268,19 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
             "ORDER_PAPER_FILL",
             f"PAPER {tx_type} {req.quantity} {symbol} @ {fill_price:.2f}",
         )
+        alert_service.notify_async(
+            event_type="ORDER_EXECUTED",
+            title=f"[PAPER] {tx_type} {symbol}",
+            message=(
+                f"Strategy: {req.strategy_id}\n"
+                f"Action: {tx_type} {req.quantity} x {symbol} ({product})\n"
+                f"Fill Price: ₹{fill_price:.2f}\n"
+                f"Order ID: {broker_id}"
+            ),
+            severity="INFO",
+        )
         return dict(row)
+
 
     # LIVE execution via Kite Connect
     try:
@@ -299,6 +315,17 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
             f"LIVE {tx_type} {req.quantity} {symbol} -> broker_order_id={broker_order_id}",
             severity="WARN",
         )
+        alert_service.notify_async(
+            event_type="ORDER_EXECUTED",
+            title=f"[LIVE] {tx_type} {symbol} Sent",
+            message=(
+                f"Strategy: {req.strategy_id}\n"
+                f"Action: {tx_type} {req.quantity} x {symbol} ({product})\n"
+                f"Order Type: {order_type}\n"
+                f"Broker Order ID: {broker_order_id}"
+            ),
+            severity="WARN",
+        )
         return dict(row)
     except Exception as exc:
         with db_session() as conn:
@@ -311,7 +338,14 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
                 (str(exc), utc_now(), req.client_order_id),
             )
         log_audit_event("ORDER_REJECTED", f"LIVE order failed: {exc}", severity="ERROR")
+        alert_service.notify_async(
+            event_type="ORDER_EXECUTED",
+            title=f"[LIVE] {tx_type} {symbol} FAILED",
+            message=f"Strategy: {req.strategy_id}\nReason: {exc}",
+            severity="ERROR",
+        )
         raise
+
 
 
 def handle_broker_order_update(data: dict):
@@ -357,6 +391,24 @@ def handle_broker_order_update(data: dict):
                 fill_qty=delta_filled,
                 fill_price=avg_price,
             )
+            alert_service.notify_async(
+                event_type="ORDER_EXECUTED",
+                title=f"[{row['mode']}] {row['transaction_type']} {row['tradingsymbol']} FILLED",
+                message=(
+                    f"Strategy: {row['strategy_id']}\n"
+                    f"Filled: {delta_filled} (Total {filled_qty}/{row['quantity']}) @ ₹{avg_price:.2f}\n"
+                    f"Broker Order ID: {broker_id}"
+                ),
+                severity="INFO",
+            )
+        elif new_status in ("REJECTED", "CANCELLED"):
+            alert_service.notify_async(
+                event_type="ORDER_EXECUTED",
+                title=f"[{row['mode']}] {row['transaction_type']} {row['tradingsymbol']} {new_status}",
+                message=f"Strategy: {row['strategy_id']}\nReason: {status_msg or 'N/A'}\nOrder ID: {broker_id}",
+                severity="ERROR" if new_status == "REJECTED" else "WARN",
+            )
+
 
 
 def list_orders(mode: str | None = None, limit: int = 50) -> list[dict]:
