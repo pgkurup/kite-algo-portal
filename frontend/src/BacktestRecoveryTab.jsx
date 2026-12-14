@@ -201,6 +201,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
           interval: btForm.interval,
           days: Number(btForm.days),
           initial_capital: Number(btForm.initial_capital),
+          use_synthetic_fallback: false,
         }),
       });
       const data = await res.json();
@@ -545,6 +546,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
                   <thead>
                     <tr>
                       <th>Time</th>
+                      <th>Contract</th>
                       <th>Side</th>
                       <th className="num">Qty</th>
                       <th className="num">Fill Price</th>
@@ -602,6 +604,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
                         return (
                           <tr key={t.order_id ?? idx}>
                             <td>{formatIst(t.timestamp)}</td>
+                            <td className="ticker-cell">{t.tradingsymbol || activeRun?.tradingsymbol}</td>
                             <td>
                               <span
                                 className={`status-pill ${

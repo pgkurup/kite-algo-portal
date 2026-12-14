@@ -113,6 +113,7 @@ class BaseStrategy(ABC):
         order_type: str = "MARKET",
         product: str = "MIS",
         price: float = 0.0,
+        reason: str = "",
     ) -> dict:
         """
         Routes a strategy trade signal through the Risk Engine + OMS.
@@ -141,9 +142,10 @@ class BaseStrategy(ABC):
         result = place_order(req)
         self.signals_emitted += 1
         self.last_signal_at = utc_now()
+        reason_suffix = f" ({reason})" if reason else ""
         log_audit_event(
             "STRATEGY_ORDER",
-            f"[{self.strategy_id}] {transaction_type} {quantity} {exchange}:{tradingsymbol} -> {result.get('status')}",
+            f"[{self.strategy_id}] {transaction_type} {quantity} {exchange}:{tradingsymbol}{reason_suffix} -> {result.get('status')}",
         )
         return result
 
@@ -255,34 +257,46 @@ class NiftyCandleMomentumOptions(BaseStrategy):
     strategy_id = "NIFTY_1M_MOMENTUM_OPT"
     name = "NIFTY 1-Min Candle Options Momentum"
     description = (
-        "Monitors NIFTY 50 1-minute candles; buys ATM weekly CE on strong bullish "
-        "candle breakout or ATM PE on strong bearish candle breakdown."
+        "Monitors NIFTY 50 1-minute candles during market hours (09:16–15:00 IST); "
+        "buys ATM weekly CE/PE on directional candle breakouts with tick-level SL/TP and time exit."
     )
     default_params = {
         "lots": 1,
         "min_candle_pts": 18.0,
         "hold_candles": 3,
-        "product": "NRML",
+        "target_pct": 12.0,
+        "sl_pct": 6.0,
+        "cooldown_candles": 2,
+        "product": "MIS",
     }
 
     def __init__(self):
         super().__init__()
         self._nifty_token: int | None = None
         self._open_option_symbol: str | None = None
+        self._open_option_token: int | None = None
+        self._open_entry_price: float = 0.0
         self._open_qty: int = 0
         self._candles_held: int = 0
+        self._cooldown_remaining: int = 0
 
     def get_subscriptions(self) -> list[int]:
+        tokens = []
         inst = lookup_instrument("NSE", "NIFTY 50")
         if inst:
             self._nifty_token = int(inst["instrument_token"])
-            return [self._nifty_token]
-        return []
+            tokens.append(self._nifty_token)
+        if self._open_option_token:
+            tokens.append(self._open_option_token)
+        return tokens
 
     def on_start(self) -> None:
         self._open_option_symbol = None
+        self._open_option_token = None
+        self._open_entry_price = 0.0
         self._open_qty = 0
         self._candles_held = 0
+        self._cooldown_remaining = 0
 
     def _pick_atm_option(self, spot: float, option_type: str) -> dict | None:
         expiries = get_option_expiries("NIFTY")
@@ -294,26 +308,79 @@ class NiftyCandleMomentumOptions(BaseStrategy):
             return None
         return min(candidates, key=lambda c: abs(float(c["strike"]) - spot))
 
+    def _is_within_market_window(self, ts_str: str | None = None) -> bool:
+        try:
+            if ts_str:
+                dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                else:
+                    dt = dt.astimezone(timezone.utc)
+            else:
+                dt = datetime.now(timezone.utc)
+            ist_minutes = ((dt.hour * 60 + dt.minute) + 330) % 1440
+            # 09:16 IST (556) to 15:00 IST (900)
+            return 556 <= ist_minutes <= 900
+        except Exception:
+            return True
+
+
+    def _close_open_option(self, reason: str, exit_price: float = 0.0) -> None:
+        if not self._open_option_symbol or self._open_qty <= 0:
+            return
+        product = str(self.params.get("product", "MIS")).upper()
+        self.submit_signal(
+            exchange="NFO",
+            tradingsymbol=self._open_option_symbol,
+            transaction_type="SELL",
+            quantity=self._open_qty,
+            product=product,
+            price=exit_price,
+            reason=reason,
+        )
+        self._open_option_symbol = None
+        self._open_option_token = None
+        self._open_entry_price = 0.0
+        self._open_qty = 0
+        self._candles_held = 0
+        self._cooldown_remaining = max(0, int(self.params.get("cooldown_candles", 2)))
+
+
+    def on_tick(self, tick: dict) -> None:
+        if not self._open_option_symbol or self._open_entry_price <= 0:
+            return
+        tok = int(tick.get("instrument_token") or 0)
+        if self._open_option_token and tok != self._open_option_token:
+            return
+        ltp = float(tick.get("ltp") or 0.0)
+        if ltp <= 0:
+            return
+
+        pnl_pct = ((ltp - self._open_entry_price) / self._open_entry_price) * 100.0
+        target_pct = float(self.params.get("target_pct", 12.0))
+        sl_pct = float(self.params.get("sl_pct", 6.0))
+
+        if target_pct > 0 and pnl_pct >= target_pct:
+            self._close_open_option("Target Hit", exit_price=ltp)
+        elif sl_pct > 0 and pnl_pct <= -sl_pct:
+            self._close_open_option("Stop Loss Hit", exit_price=ltp)
+
     def on_candle(self, candle: dict) -> None:
         if self._nifty_token and int(candle["instrument_token"]) != self._nifty_token:
             return
-
-        product = str(self.params.get("product", "NRML")).upper()
 
         # Manage existing option position hold duration
         if self._open_option_symbol:
             self._candles_held += 1
             if self._candles_held >= int(self.params.get("hold_candles", 3)):
-                self.submit_signal(
-                    exchange="NFO",
-                    tradingsymbol=self._open_option_symbol,
-                    transaction_type="SELL",
-                    quantity=self._open_qty,
-                    product=product,
-                )
-                self._open_option_symbol = None
-                self._open_qty = 0
-                self._candles_held = 0
+                self._close_open_option("Time Exit")
+            return
+
+        if self._cooldown_remaining > 0:
+            self._cooldown_remaining -= 1
+            return
+
+        if not self._is_within_market_window(candle.get("minute")):
             return
 
         body = float(candle["close"]) - float(candle["open"])
@@ -326,20 +393,32 @@ class NiftyCandleMomentumOptions(BaseStrategy):
         if not contract:
             return
 
-        lot_size = int(contract.get("lot_size") or 75)
+        product = str(self.params.get("product", "MIS")).upper()
+        lot_size = int(contract.get("lot_size") or 65)
         qty = lot_size * max(1, int(self.params.get("lots", 1)))
-        market_data.subscribe([int(contract["instrument_token"])])
+        opt_token = int(contract["instrument_token"])
+        market_data.subscribe([opt_token])
 
-        self.submit_signal(
+        res = self.submit_signal(
             exchange="NFO",
             tradingsymbol=contract["tradingsymbol"],
             transaction_type="BUY",
             quantity=qty,
             product=product,
+            reason=f"Breakout ({body:+.1f} pts)",
         )
+
+        fill_px = float(res.get("average_price") or 0.0)
+        if fill_px <= 0:
+            opt_tick = market_data.get_tick(opt_token)
+            fill_px = float(opt_tick["ltp"]) if opt_tick else 0.0
+
         self._open_option_symbol = contract["tradingsymbol"]
+        self._open_option_token = opt_token
+        self._open_entry_price = fill_px
         self._open_qty = qty
         self._candles_held = 0
+
 
 
 # ---------------------------------------------------------------------------

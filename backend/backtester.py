@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from auth_service import get_kite_client
 from database import db_session, log_audit_event, utc_now
-from instrument_master import lookup_instrument, get_option_expiries, get_option_chain
+from instrument_master import lookup_instrument
 from strategy_engine import EquityTickBreakout, NiftyCandleMomentumOptions
 
 
@@ -23,12 +23,12 @@ class BacktestRequest(BaseModel):
     slippage_bps: float = 2.0
     brokerage_per_order: float = 20.0
     params: dict[str, Any] = {}
-    use_synthetic_fallback: bool = True
+    use_synthetic_fallback: bool = False
 
 
 class SimulatedBrokerLedger:
     """
-    Isolated in-memory OMS + fill simulator for zero-side-effect historical replay.
+    Isolated in-memory OMS + fill simulator matching live PAPER execution.
     """
 
     def __init__(
@@ -43,6 +43,7 @@ class SimulatedBrokerLedger:
         self.brokerage_per_order = float(brokerage_per_order)
         self.positions: dict[str, dict[str, Any]] = {}
         self.last_prices: dict[str, float] = {}
+        self.option_anchor: dict[str, tuple[float, float, str]] = {}
         self.trades: list[dict[str, Any]] = []
         self.equity_curve: list[dict[str, Any]] = []
         self.current_timestamp: str = utc_now()
@@ -53,27 +54,37 @@ class SimulatedBrokerLedger:
 
     def _estimate_option_premium(self, tradingsymbol: str, spot: float) -> float:
         """
-        Estimates a realistic option premium from spot when replaying NIFTY 50 index candles
-        without separate historical option chain bars.
+        Delta-calibrated option premium estimator (~0.50 ATM delta + intraday theta)
+        used only when real NFO historical bars are unavailable for a contract.
         """
         if spot <= 0:
             return 100.0
         try:
-            if tradingsymbol.endswith("CE"):
+            is_ce = tradingsymbol.endswith("CE")
+            is_pe = tradingsymbol.endswith("PE")
+            if is_ce or is_pe:
                 digits = "".join(ch for ch in tradingsymbol[:-2] if ch.isdigit())
                 strike = float(digits[-5:]) if len(digits) >= 5 else spot
-                intrinsic = max(0.0, spot - strike)
-                time_val = max(25.0, spot * 0.0045 * math.exp(-abs(spot - strike) / (spot * 0.015)))
-                return round(intrinsic + time_val, 2)
-            if tradingsymbol.endswith("PE"):
-                digits = "".join(ch for ch in tradingsymbol[:-2] if ch.isdigit())
-                strike = float(digits[-5:]) if len(digits) >= 5 else spot
-                intrinsic = max(0.0, strike - spot)
-                time_val = max(25.0, spot * 0.0045 * math.exp(-abs(spot - strike) / (spot * 0.015)))
-                return round(intrinsic + time_val, 2)
+                moneyness = (spot - strike) if is_ce else (strike - spot)
+
+                atm_base = spot * 0.0040
+                delta = 0.5 + 0.35 * math.tanh(moneyness / 150.0)
+                est = atm_base + (moneyness * delta)
+
+                if tradingsymbol in self.option_anchor:
+                    _, _, entry_ts = self.option_anchor[tradingsymbol]
+                    try:
+                        t0 = datetime.fromisoformat(entry_ts.replace("Z", "+00:00"))
+                        t1 = datetime.fromisoformat(self.current_timestamp.replace("Z", "+00:00"))
+                        mins_held = max(0.0, (t1 - t0).total_seconds() / 60.0)
+                        est -= mins_held * 0.30
+                    except Exception:
+                        pass
+
+                return round(max(5.0, est), 2)
         except Exception:
             pass
-        return round(max(35.0, spot * 0.005), 2)
+        return round(max(25.0, spot * 0.004), 2)
 
     def execute_order(
         self,
@@ -84,6 +95,7 @@ class SimulatedBrokerLedger:
         quantity: int,
         price: float = 0.0,
         spot_reference: float = 0.0,
+        reason: str = "",
     ) -> dict[str, Any]:
         side = transaction_type.upper()
         qty = int(quantity)
@@ -115,6 +127,7 @@ class SimulatedBrokerLedger:
         old_qty = pos["net_qty"]
         old_avg = pos["avg_price"]
         trade_pnl = 0.0
+        is_close = False
 
         if old_qty == 0 or (old_qty > 0 and signed_qty > 0) or (old_qty < 0 and signed_qty < 0):
             total_qty = abs(old_qty) + abs(signed_qty)
@@ -124,7 +137,10 @@ class SimulatedBrokerLedger:
                 else 0.0
             )
             pos["net_qty"] = old_qty + signed_qty
+            if old_qty == 0 and (tradingsymbol.endswith("CE") or tradingsymbol.endswith("PE")):
+                self.option_anchor[tradingsymbol] = (spot_reference, fill_px, self.current_timestamp)
         else:
+            is_close = True
             closing_qty = min(abs(old_qty), abs(signed_qty))
             if old_qty > 0:
                 trade_pnl = (fill_px - old_avg) * closing_qty
@@ -136,12 +152,14 @@ class SimulatedBrokerLedger:
             pos["net_qty"] = new_qty
             if new_qty == 0:
                 pos["avg_price"] = 0.0
+                self.option_anchor.pop(tradingsymbol, None)
             elif (old_qty > 0 and new_qty < 0) or (old_qty < 0 and new_qty > 0):
                 pos["avg_price"] = fill_px
 
         net_trade_pnl = round(trade_pnl - self.brokerage_per_order, 2)
         self.cash += trade_pnl - self.brokerage_per_order
 
+        trade_reason = reason or ("Exit" if is_close else "Signal Entry")
         trade_record = {
             "timestamp": self.current_timestamp,
             "exchange": exchange,
@@ -152,7 +170,8 @@ class SimulatedBrokerLedger:
             "gross_pnl": round(trade_pnl, 2),
             "fees": round(self.brokerage_per_order, 2),
             "net_pnl": net_trade_pnl,
-            "is_close": old_qty != 0 and ((old_qty > 0 and side == "SELL") or (old_qty < 0 and side == "BUY")),
+            "is_close": is_close,
+            "reason": trade_reason,
         }
         self.trades.append(trade_record)
         return {"status": "COMPLETE", "average_price": fill_px, "filled_qty": qty}
@@ -165,7 +184,7 @@ class SimulatedBrokerLedger:
                 continue
             sym = pos["tradingsymbol"]
             mark = self.last_prices.get(sym, 0.0)
-            if spot_reference > 0 and (sym.endswith("CE") or sym.endswith("PE")):
+            if mark <= 0 and spot_reference > 0 and (sym.endswith("CE") or sym.endswith("PE")):
                 mark = self._estimate_option_premium(sym, spot_reference)
                 self.last_prices[sym] = mark
             if mark <= 0:
@@ -180,8 +199,6 @@ class SimulatedBrokerLedger:
                 "equity": self.total_equity(spot_reference),
             }
         )
-
-
 class BacktestEngine:
     def __init__(self):
         self._lock = threading.Lock()
@@ -195,20 +212,25 @@ class BacktestEngine:
         else:
             raise ValueError(f"Unsupported strategy_id for backtest: {strategy_id}")
 
+        # Inherit saved parameters from SQLite strategies table first
+        try:
+            with db_session() as conn:
+                row = conn.execute(
+                    "SELECT params_json FROM strategies WHERE strategy_id = ?", (sid,)
+                ).fetchone()
+                if row and row["params_json"]:
+                    strat.params.update(json.loads(row["params_json"]))
+        except Exception:
+            pass
+
         strat.params.update(override_params or {})
         strat.status = "RUNNING"
         return strat
 
+
     def _generate_synthetic_candles(
         self, base_price: float, interval: str, days: int
     ) -> list[dict[str, Any]]:
-        bars_per_day = {
-            "minute": 75,
-            "3minute": 50,
-            "5minute": 40,
-            "15minute": 25,
-            "day": 1,
-        }.get(interval, 60)
         step_minutes = {
             "minute": 1,
             "3minute": 3,
@@ -217,34 +239,68 @@ class BacktestEngine:
             "day": 1440,
         }.get(interval, 1)
 
-        total_bars = max(30, min(days * bars_per_day, 1500))
         rng = random.Random(42)
-        px = float(base_price or 23000.0)
-        start_dt = datetime.now(timezone.utc) - timedelta(minutes=total_bars * step_minutes)
+        px = float(base_price or 25950.0)
+        ist = timezone(timedelta(hours=5, minutes=30))
+        today_ist = datetime.now(ist).replace(hour=9, minute=15, second=0, microsecond=0)
 
         candles = []
-        for i in range(total_bars):
-            ts = (start_dt + timedelta(minutes=i * step_minutes)).isoformat()
-            # Periodic momentum waves so breakout & momentum strategies trigger realistic trades
-            wave = math.sin(i / 9.0) * (px * 0.0022)
-            noise = rng.gauss(0, px * 0.0014)
-            open_px = round(px, 2)
-            close_px = round(max(10.0, open_px + wave + noise), 2)
-            high_px = round(max(open_px, close_px) + abs(rng.gauss(0, px * 0.0008)), 2)
-            low_px = round(max(5.0, min(open_px, close_px) - abs(rng.gauss(0, px * 0.0008))), 2)
-            candles.append(
-                {
-                    "date": ts,
-                    "open": open_px,
-                    "high": high_px,
-                    "low": low_px,
-                    "close": close_px,
-                    "volume": rng.randint(15000, 120000),
-                }
-            )
-            px = close_px
+        num_days = max(1, min(int(days), 10))
+        for d_offset in range(num_days - 1, -1, -1):
+            day_start = today_ist - timedelta(days=d_offset)
+            if day_start.weekday() >= 5:
+                continue
+            bars_in_session = 375 // step_minutes if step_minutes < 1440 else 1
+            for i in range(bars_in_session):
+                bar_dt = day_start + timedelta(minutes=i * step_minutes)
+                if bar_dt > datetime.now(ist):
+                    break
+                ts = bar_dt.isoformat()
+                noise = rng.gauss(0, px * 0.00035)
+                open_px = round(px, 2)
+                close_px = round(max(10.0, open_px + noise), 2)
+                high_px = round(max(open_px, close_px) + abs(rng.gauss(0, px * 0.00018)), 2)
+                low_px = round(max(5.0, min(open_px, close_px) - abs(rng.gauss(0, px * 0.00018))), 2)
+                candles.append(
+                    {
+                        "date": ts,
+                        "open": open_px,
+                        "high": high_px,
+                        "low": low_px,
+                        "close": close_px,
+                        "volume": rng.randint(15000, 120000),
+                    }
+                )
+                px = close_px
         return candles
 
+    def _fetch_kite_candles(
+        self, token: int, from_dt: datetime, to_dt: datetime, interval: str
+    ) -> list[dict[str, Any]]:
+        kite = get_kite_client()
+        raw = kite.historical_data(
+            instrument_token=token,
+            from_date=from_dt,
+            to_date=to_dt,
+            interval=interval,
+        )
+        if not raw:
+            return []
+        return [
+            {
+                "date": (
+                    c["date"].isoformat()
+                    if hasattr(c["date"], "isoformat")
+                    else str(c["date"])
+                ),
+                "open": float(c["open"]),
+                "high": float(c["high"]),
+                "low": float(c["low"]),
+                "close": float(c["close"]),
+                "volume": int(c.get("volume") or 0),
+            }
+            for c in raw
+        ]
     def _load_candles(
         self,
         exchange: str,
@@ -257,42 +313,26 @@ class BacktestEngine:
         token = int(inst["instrument_token"]) if inst else 256265
         base_price = float(inst["last_price"]) if inst and inst.get("last_price") else 0.0
         if base_price <= 0:
-            base_price = 23000.0 if "NIFTY" in tradingsymbol.upper() else 1500.0
+            base_price = 25950.0 if "NIFTY" in tradingsymbol.upper() else 1500.0
 
         to_dt = datetime.now(timezone.utc)
         from_dt = to_dt - timedelta(days=max(1, min(int(days), 60)))
 
         try:
-            kite = get_kite_client()
-            raw = kite.historical_data(
-                instrument_token=token,
-                from_date=from_dt,
-                to_date=to_dt,
-                interval=interval,
-            )
-            if raw:
-                normalized = [
-                    {
-                        "date": (
-                            c["date"].isoformat()
-                            if hasattr(c["date"], "isoformat")
-                            else str(c["date"])
-                        ),
-                        "open": float(c["open"]),
-                        "high": float(c["high"]),
-                        "low": float(c["low"]),
-                        "close": float(c["close"]),
-                        "volume": int(c.get("volume") or 0),
-                    }
-                    for c in raw
-                ]
+            normalized = self._fetch_kite_candles(token, from_dt, to_dt, interval)
+            if normalized:
                 return token, normalized, "KITE_HISTORICAL"
         except Exception as exc:
             if not use_synthetic_fallback:
-                raise ValueError(f"Kite historical data unavailable: {exc}")
+                raise ValueError(
+                    f"Kite historical data unavailable for {exchange}:{tradingsymbol} ({exc}). "
+                    "Ensure Kite session is active and Historical Data API is enabled."
+                )
 
         if not use_synthetic_fallback:
-            raise ValueError("No historical candles returned and synthetic fallback is disabled.")
+            raise ValueError(
+                f"No Kite historical candles returned for {exchange}:{tradingsymbol} over the last {days} day(s)."
+            )
 
         return token, self._generate_synthetic_candles(base_price, interval, days), "SYNTHETIC_REPLAY"
 
@@ -318,7 +358,6 @@ class BacktestEngine:
             else (99.99 if gross_profit > 0 else 0.0)
         )
 
-        # Max Drawdown across equity curve
         peak = initial_capital
         max_dd_amt = 0.0
         max_dd_pct = 0.0
@@ -337,7 +376,6 @@ class BacktestEngine:
                 returns.append((eq - prev_eq) / prev_eq)
             prev_eq = eq
 
-        # Annualized Sharpe-like ratio across bar returns
         sharpe = 0.0
         if len(returns) > 2:
             mean_r = sum(returns) / len(returns)
@@ -387,7 +425,6 @@ class BacktestEngine:
                 brokerage_per_order=req.brokerage_per_order,
             )
 
-            # Bind strategy to isolated token map & simulated submit_signal
             strat.on_start()
             if isinstance(strat, EquityTickBreakout):
                 strat._token_to_symbol = {token: symbol}
@@ -395,6 +432,22 @@ class BacktestEngine:
                 strat._nifty_token = token
 
             current_spot = 0.0
+            option_bars_cache: dict[int, dict[str, dict[str, float]]] = {}
+            from_dt = datetime.now(timezone.utc) - timedelta(days=max(1, min(int(req.days), 60)))
+            to_dt = datetime.now(timezone.utc)
+
+            def _get_option_bar(opt_token: int, ts_minute: str) -> dict[str, float] | None:
+                if opt_token not in option_bars_cache:
+                    by_min: dict[str, dict[str, float]] = {}
+                    if data_source == "KITE_HISTORICAL" and opt_token < 999000:
+                        try:
+                            bars = self._fetch_kite_candles(opt_token, from_dt, to_dt, req.interval)
+                            for b in bars:
+                                by_min[b["date"][:16]] = b
+                        except Exception:
+                            pass
+                    option_bars_cache[opt_token] = by_min
+                return option_bars_cache[opt_token].get(ts_minute)
 
             def _sim_submit_signal(
                 *,
@@ -405,6 +458,7 @@ class BacktestEngine:
                 order_type: str = "MARKET",
                 product: str = "MIS",
                 price: float = 0.0,
+                reason: str = "",
             ) -> dict:
                 res = ledger.execute_order(
                     exchange=exchange,
@@ -413,13 +467,14 @@ class BacktestEngine:
                     quantity=quantity,
                     price=price,
                     spot_reference=current_spot,
+                    reason=reason,
                 )
                 strat.signals_emitted += 1
                 return res
 
+
             strat.submit_signal = _sim_submit_signal
 
-            # Fallback option contract picker if offline instruments table has no NFO rows
             if isinstance(strat, NiftyCandleMomentumOptions):
                 orig_picker = strat._pick_atm_option
 
@@ -438,9 +493,9 @@ class BacktestEngine:
 
                 strat._pick_atm_option = _safe_picker
 
-            # Replay every bar into both tick path (O -> H/L -> C) and candle path
             for bar in candles:
                 ts = bar["date"]
+                ts_min = ts[:16]
                 ledger.current_timestamp = ts
                 o_px = float(bar["open"])
                 h_px = float(bar["high"])
@@ -448,18 +503,36 @@ class BacktestEngine:
                 c_px = float(bar["close"])
                 vol = int(bar.get("volume") or 0)
 
-                # Simulate intra-bar path so tick-based strategies see highs & lows
                 path = [o_px, h_px, l_px, c_px] if c_px >= o_px else [o_px, l_px, h_px, c_px]
-                for px in path:
+                for step_idx, px in enumerate(path):
                     current_spot = px
                     ledger.update_mark(symbol, px)
+
+                    if isinstance(strat, NiftyCandleMomentumOptions) and strat._open_option_symbol:
+                        opt_sym = strat._open_option_symbol
+                        opt_tok = strat._open_option_token or 0
+                        opt_bar = _get_option_bar(opt_tok, ts_min) if opt_tok else None
+                        if opt_bar:
+                            opt_path = (
+                                [opt_bar["open"], opt_bar["high"], opt_bar["low"], opt_bar["close"]]
+                                if opt_bar["close"] >= opt_bar["open"]
+                                else [opt_bar["open"], opt_bar["low"], opt_bar["high"], opt_bar["close"]]
+                            )
+                            opt_px = float(opt_path[min(step_idx, 3)])
+                        else:
+                            opt_px = ledger._estimate_option_premium(opt_sym, px)
+
+                        ledger.update_mark(opt_sym, opt_px)
+                        if opt_tok:
+                            strat.on_tick({"instrument_token": opt_tok, "ltp": opt_px, "volume": vol})
+
                     strat.ticks_processed += 1
                     strat.on_tick({"instrument_token": token, "ltp": px, "volume": vol})
 
                 strat.on_candle(
                     {
                         "instrument_token": token,
-                        "minute": ts[:16],
+                        "minute": ts,
                         "open": o_px,
                         "high": h_px,
                         "low": l_px,
@@ -469,7 +542,6 @@ class BacktestEngine:
                 )
                 ledger.record_equity(ts, spot_reference=c_px)
 
-            # Square off any open backtest positions on the final bar for clean MTM accounting
             if candles:
                 last_bar = candles[-1]
                 ledger.current_timestamp = last_bar["date"]
@@ -483,6 +555,7 @@ class BacktestEngine:
                             transaction_type="SELL" if nq > 0 else "BUY",
                             quantity=abs(nq),
                             spot_reference=last_close,
+                            reason="End of Backtest Square-Off",
                         )
                 ledger.record_equity(last_bar["date"], spot_reference=last_close)
 
@@ -490,7 +563,6 @@ class BacktestEngine:
             run_id = f"BT-{uuid.uuid4().hex[:10].upper()}"
             created_at = utc_now()
 
-            # Downsample equity curve to max 150 points for fast API/UI rendering
             curve = ledger.equity_curve
             if len(curve) > 150:
                 step = max(1, len(curve) // 150)
