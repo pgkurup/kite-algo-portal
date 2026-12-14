@@ -167,7 +167,7 @@ class AlertService:
         safe_title = self._escape_md(str(title))
         safe_msg = self._escape_md(str(message))
         text = f"{emoji} *{safe_title}*\n{safe_msg}"
-        url = f"https://telegram.org{token}/sendMessage"
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             self._post_json(
                 url,
