@@ -1,8 +1,15 @@
 import { useState, useEffect } from 'react';
 import SignalsTab from './SignalsTab.jsx';
+import DashboardTab from './DashboardTab.jsx';
+import StrategiesTab from './StrategiesTab.jsx';
+import AutoHedgerTab from './AutoHedgerTab.jsx';
+import BacktestRecoveryTab from './BacktestRecoveryTab.jsx';
+import OpsControlTab from './OpsControlTab.jsx';
 
 
-const API_BASE = 'http://localhost:8000/api';
+
+const API_BASE = import.meta.env.VITE_API_BASE || '/api';
+
 
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -22,7 +29,7 @@ export default function App() {
   const [loadingMode, setLoadingMode] = useState(''); // 'auto' | 'browser' | ''
   const [error, setError] = useState('');
 
-  const [activeTab, setActiveTab] = useState('user');
+  const [activeTab, setActiveTab] = useState('dashboard');
   const [profile, setProfile] = useState(null);
 
   useEffect(() => {
@@ -283,6 +290,18 @@ export default function App() {
           Strategies
         </button>
         <button
+          className={`tab-btn ${activeTab === 'hedger' ? 'active' : ''}`}
+          onClick={() => setActiveTab('hedger')}
+        >
+          AutoHedger
+        </button>
+        <button
+          className={`tab-btn ${activeTab === 'backtest' ? 'active' : ''}`}
+          onClick={() => setActiveTab('backtest')}
+        >
+          Backtest &amp; Recovery
+        </button>
+        <button
            className={`tab-btn ${activeTab === 'dashboard' ? 'active' : ''}`}
            onClick={() => setActiveTab('dashboard')}
         >
@@ -293,6 +312,12 @@ export default function App() {
            onClick={() => setActiveTab('signals')}
         >
            Signals
+        </button>
+        <button
+          className={`tab-btn ${activeTab === 'ops' ? 'active' : ''}`}
+          onClick={() => setActiveTab('ops')}
+        >
+          Ops &amp; Alerts
         </button>
       </nav>
 
@@ -341,15 +366,12 @@ export default function App() {
         </section>
       )}
 
-      {activeTab === 'strategies' && (
-        <section className="panel">
-          <h3>Strategies</h3>
-          <p className="subtitle" style={{ marginTop: '0.75rem' }}>
-            Add new tabs in <code>App.jsx</code> to connect your order and ticker endpoints.
-          </p>
-        </section>
-      )}
+      {activeTab === 'strategies' && <StrategiesTab apiBase={API_BASE} />}
+      {activeTab === 'hedger' && <AutoHedgerTab apiBase={API_BASE} />}
+      {activeTab === 'backtest' && <BacktestRecoveryTab apiBase={API_BASE} />}
+      {activeTab === 'dashboard' && <DashboardTab apiBase={API_BASE} />}
       {activeTab === 'signals' && <SignalsTab apiBase={API_BASE} />}
+      {activeTab === 'ops' && <OpsControlTab apiBase={API_BASE} />}
     </div>
   );
 }

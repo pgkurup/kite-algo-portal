@@ -1,0 +1,67 @@
+9. Live Tick Data Collection Engine
+9.1 Objective
+Capture live market updates from Zerodha Kite WebSocket and store them for independent
+historical replay.
+This module must operate independently of the trading strategy.
+Even when the strategy is stopped, the user should be able to enable market data recording.
+
+9.2 WebSocket subscription
+Subscribe to:
+ NIFTY 50 index.
+ Selected CE contract.
+ Selected PE contract.
+Use Full mode for options.
+The application should capture the following information:
+ LTP.
+ Last traded quantity.
+ Cumulative volume.
+ Last trade time.
+ Exchange timestamp.
+ Five-level bid/ask market depth.
+ Open interest.
+ Local receipt timestamp.
+The index packet has a different structure from option packets. Implement the correct parser for
+both.
+9.3 Data storage requirements
+Create a separate market data storage service.
+Suggested table: market_ticks
+Column Data type
+id BIGINT
+instrument_token BIGINT
+trading_symbol VARCHAR
+exchange_timestam
+p
+
+TIMESTAM
+P
+received_at TIMESTAM
+P
+last_trade_time TIMESTAM
+P
+last_price DECIMAL
+
+last_traded_quantity BIGINT
+volume_traded BIGINT
+best_bid_price DECIMAL
+best_bid_qty BIGINT
+best_ask_price DECIMAL
+best_ask_qty BIGINT
+depth_json JSONB
+open_interest BIGINT
+Create indexes on:
+ instrument_token + exchange_timestamp.
+ trading_symbol + exchange_timestamp.
+ received_at.
+Partition the table by trading date or month.
+Avoid duplicate records using a suitable event identifier or deduplication strategy. Do not assume
+two identical prices are duplicate ticks.
+9.4 CSV export
+Provide a CSV export function with the following naming convention:
+NIFTY_TICKS_YYYYMMDD.csv
+Separate files should be available for:
+ Nifty spot.
+ CE option.
+ PE option.
+ Combined strategy ticks.
+CSV export should support date range and instrument selection.
+The database remains the authoritative source.

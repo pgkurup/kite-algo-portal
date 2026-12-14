@@ -1,0 +1,32 @@
+
+Phase 2 Breakdown (3 Sub-Phases)
+
+
+1. Phase 2A — Pre-Trade Risk Engine & Emergency Kill Switch (backend/risk_engine.py)
+
+Every order (whether manual from the Dashboard or automated from a strategy) passes through hard risk checks before touching Zerodha or the Paper simulator:
+• Max Daily Loss Kill-Switch: Tracks realized + unrealized daily P&L per mode (PAPER / LIVE); if loss breaches your cap, it automatically trips the Kill Switch, halts all strategies, and blocks new orders.
+• Position & Order Caps: Enforces maximum open positions, maximum lots/quantity per order, maximum single-order notional value, and symbol/exchange allowlists.
+• Emergency Flatten All / Kill Switch (POST /api/risk/kill-switch): Immediately pauses all running strategies, cancels open orders, and places market exit orders to close all open positions.
+• Persistent Risk Config: Stores your limits in SQLite (risk_limits / system_state) so settings survive container restarts.
+
+2. Phase 2B — Common Strategy Interface & Engine (backend/strategy_engine.py)
+
+Provides a standardized lifecycle and execution framework so any strategy plugs cleanly into your live tick stream and Risk Engine:
+• Standard Base Class (BaseStrategy): Defines on_start(), on_stop(), on_tick(tick), and on_candle(candle) hooks plus a helper submit_signal() that routes through risk_engine -> oms.
+• Strategy Runner & Registry: Manages multiple strategies concurrently, handles per-strategy state (RUNNING, PAUSED, STOPPED, ERROR), and isolates exceptions so one strategy crashing never affects others.
+• Built-In Starter / Reference Strategy: Wires up a clean sample strategy (such as your Nifty 100 crossover scanner or an index option momentum/straddle template) to verify end-to-end automated execution in PAPER mode.
+
+3. Phase 2C — Strategies & Risk Controls UI (frontend/src/StrategiesTab.jsx)
+
+Adds a dedicated Strategies & Risk tab to your React dashboard:
+• Live Risk Controls Panel: Edit Max Daily Loss, Max Open Positions, and Max Order Value live, plus view current daily drawdown progress.
+• Red Emergency Kill Switch Button: One-click confirmation banner to halt trading and flatten all positions immediately.
+• Strategy Cards & Controls: Start, pause, stop, and inspect live status, parameters, and per-strategy P&L for every registered strategy.
+
+Recommended Build Order
+
+1. Start with Phase 2A (risk_engine.py + oms.py hook): Guarantees no strategy can ever bypass your loss or lot caps from day one.
+2. Follow with Phase 2B (strategy_engine.py): Connects live KiteTicker ticks to strategy logic and routes signals through Phase 2A.
+3. Finish with Phase 2C (StrategiesTab.jsx): Gives you browser controls to configure risk limits, toggle strategies, and hit the Kill Switch.
+Would you like to start Phase 2A right now by generating backend/risk_engine.py and wiring it into backend/oms.py and backend/main.py, or do you want to adjust any specific risk rules (e.g., per-strategy loss limits or trading time windows) first?

@@ -1,0 +1,42 @@
+
+What Each Step of Phase 3 Does (Without the Jargon)
+
+
+Step	Technical Name	What It Actually Does for You
+Step 3A	Greeks & Exposure Engine	The Risk Dashboard Meter: Looks at all your open NIFTY or BANKNIFTY options and calculates one simple number (Net Delta)—telling you, "If NIFTY moves 100 points right now, how many rupees will I win or lose?"
+Step 3B	AutoHedger Background Worker	The Automatic Airbag: Runs quietly in the background every few seconds. If your directional risk gets too high (or if you sold an option without protection), it automatically buys a cheap, far-away option (OTM Wing) to cap your maximum possible loss. When you close your main trade, it automatically sells the insurance too.
+Step 3C	AutoHedger Screen in the App	Your Control Switch: Adds a screen to your web app where you can turn the AutoHedger ON/OFF, set how much risk you're comfortable taking, and view a log of every protective trade it placed.
+
+
+Why You Need This for Options Trading
+
+• Prevents "Flash Crash" Wipeouts: Option prices move very fast. If a strategy crashes, freezes, or gets caught in a sudden market spike, the AutoHedger steps in independently so one bad move can't blow up your account.
+• Protects Both Manual & Bot Trades: Because it watches your overall account positions rather than a single strategy, it protects you whether an automated bot placed the trade or you clicked "Buy/Sell" yourself.
+• No Heavy Software Installs: Everything runs using lightweight built-in Python math, so you won't have to rebuild or bloat your server container.
+
+
+Phase 3 Architecture & Build Sequence
+
+
+Sub-Phase	Target Files	Core Deliverables
+Phase 3A: Option Greeks & Exposure Engine	backend/greeks_engine.py
+backend/database.py	• Black-76 / Black-Scholes IV solver & Greeks calculator (Delta, Gamma, Theta, Vega) for NFO CE/PE options.
+• Portfolio aggregation grouped by underlying (NIFTY, BANKNIFTY, etc.) computing Net Delta (in lots & shares), Net Vega, Net Theta, and naked short option count.
+• SQLite hedger_config & hedge_events tables to persist thresholds and audit every auto-hedge action.
+Phase 3B: Independent AutoHedger Worker	backend/auto_hedger.py
+backend/main.py	• Standalone background thread/task polling active positions (PAPER & LIVE) every 2–3 seconds—completely decoupled from StrategyEngine so it still protects you even if a strategy crashes or pauses.
+• Delta-Breach Hedging: Automatically buys OTM CE or PE wings when abs(net_delta) exceeds your configured cap.
+• Tail-Risk Wing Guard: Ensures every short option lot has a paired long OTM wing within a max strike distance.
+• Hedge Unwind & Cooldowns: Cleanly unwinds excess hedges when primary positions close, with cooldown timers and OMS Risk Engine integration to prevent hedge-order loops.
+Phase 3C: Greeks & AutoHedger UI	frontend/src/AutoHedgerTab.jsx (or Risk/Strategies sub-panel)
+frontend/src/App.jsx
+frontend/src/App.css	• Live per-underlying Net Delta / Gamma / Theta / Vega exposure cards.
+• Toggle switch to Enable / Disable AutoHedger, adjust Max Net Delta, Target Hedge Delta, OTM Wing Offset (strikes), and Cooldown (sec).
+• Live Hedge Audit History table showing every triggered hedge order and the Delta reduction achieved.
+
+
+Key Design Safeguards Built Into Phase 3
+
+1. Strategy-Agnostic Protection: Reads directly from your OMS/Position book (get_positions(mode)), so manual trades and automated strategies receive identical Delta and tail-risk protection.
+2. Kill Switch Integration: If the Emergency Kill Switch trips while flattening positions, the AutoHedger pauses new hedge entries so it never fights a full portfolio liquidation.
+3. Zero External Math Dependencies: Uses Python's standard math.erf / math.exp for Black-76 pricing and Newton-Raphson Implied Volatility—no heavy scipy or py_vollib container rebuilds required.

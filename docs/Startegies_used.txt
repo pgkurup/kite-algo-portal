@@ -1,0 +1,21 @@
+
+Evaluation of the Two Built-In Strategies
+
+
+Strategy ID	Trades Options?	What It Actually Does	Suitability for Real Options Trading
+EQUITY_TICK_BREAKOUT	No (NSE Cash Equities only)	Buys/sells INFY, RELIANCE, TCS, HDFCBANK, ICICIBANK on fixed % price moves from the start price.	Not applicable to options — lacks lot-size scaling, expiry selection, and option-specific exits.
+NIFTY_1M_MOMENTUM_OPT	Yes (NFO NIFTY ATM Weekly CE/PE)	Buys 1 lot of ATM weekly CE or PE when a 1-minute NIFTY 50 candle moves >= 18 points, then exits blindly after 3 candles.	Test template only — lacks premium-based Stop Loss/Target, implied volatility (IV) checks, time-of-day filters, and theta decay protection.
+
+
+What Production Options Strategies Need (Before Going Live)
+
+Because options prices are non-linear (affected by Delta, Theta decay, and Implied Volatility), moving from a starter template to a real options strategy requires adding four critical layers:
+1. Option-Premium Risk Management (Not Just Underlying Spot):
+	• NIFTY_1M_MOMENTUM_OPT currently exits strictly on a timer (hold_candles: 3). In live NFO markets, a sudden reversal can wipe out 30–50% of an option's premium inside a single 1-minute candle.
+	• Fix: Subscribe to the bought/sold option's live tick (contract["instrument_token"]) and enforce a percentage or point Stop Loss, Target, and Trailing SL on the option's actual LTP.
+2. Market Session & Expiry Time Filters (IST):
+	• Avoid entering directional option buys during choppy open spikes (09:15–09:25 IST) or late-day theta burn (after 15:00 IST), and handle weekly expiry days differently from non-expiry days.
+3. Defined-Risk Multi-Leg Support (Spreads / Straddles / Iron Condors):
+	• Single-leg option buying suffers from high theta decay in sideways markets, while naked option selling carries tail risk—which is why your architecture plans an AutoHedger in Phase 3 to cap net portfolio delta and tail exposure.
+4. 2–4 Week Paper Burn-In:
+	• Always validate any upgraded options strategy in PAPER mode across multiple market regimes (trending, range-bound, and weekly expiry) before enabling LIVE execution.

@@ -1,0 +1,30 @@
+
+Phase 4A: Crash Recovery & Broker Reconciliation (backend/recovery_engine.py)
+
+Goal: Guarantee that if the container restarts, Wi-Fi drops, or your laptop sleeps mid-session, your local SQLite state re-syncs cleanly with Zerodha before any strategy or hedger resumes.
+• Startup Reconciliation (reconcile_on_boot()):
+	• Pulls live kite.orders() and kite.positions() in LIVE mode (or validates internal ledger consistency in PAPER mode) and flags any orphaned/mismatched positions.
+• Safe Strategy & Hedger Resume:
+	• Restores strategy states (RUNNING / PAUSED) and AutoHedger armed status from SQLite only after reconciliation passes without critical drift.
+• Heartbeat & Drift Monitor:
+	• Logs recovery snapshots and audit events into SQLite (recovery_logs table) and exposes /api/recovery/status and /api/recovery/reconcile in backend/main.py.
+
+Phase 4B: Historical Backtesting & Replay Engine (backend/backtester.py)
+
+Goal: Validate your BaseStrategy subclasses against historical OHLCV candles from Zerodha (kite.historical_data()) or local CSV/SQLite candle caches before risking live capital.
+• Zero-Rewrite Strategy Execution:
+	• Feeds historical candles bar-by-bar into your exact Phase 2B strategy classes (strategy_engine.py) using a simulated fill engine with configurable slippage and brokerage/taxes.
+• Performance & Risk Metrics:
+	• Computes Net P&L, Win Rate, Profit Factor, Max Drawdown (₹ and %), Sharpe Ratio, and Trade-by-Trade Equity Curve.
+• Persistence & Endpoints:
+	• Saves backtest runs in SQLite (backtest_runs table) and exposes POST /api/backtest/run and GET /api/backtest/history in backend/main.py.
+
+Phase 4C: Recovery, Backtester & Paper Burn-In UI (frontend/src/Phase4Tab.jsx)
+
+Goal: Give you a single control center in React to run backtests, audit crash-recovery syncs, and track your 2–4 week Paper Burn-In readiness gate.
+• Backtest Runner & Equity Chart:
+	• Select strategy, instrument, timeframe (5minute, 15minute, day), date range, and initial capital—then view KPI cards, equity curve, and trade log.
+• Reconciliation & Recovery Monitor:
+	• Displays last startup reconciliation status, local-vs-broker position diff table, and a manual Reconcile Now button.
+• Paper Burn-In Readiness Checklist:
+	• Tracks your multi-day PAPER trading stats (trading days logged, total paper trades, max daily drawdown observed, win rate) against go-live safety criteria.
