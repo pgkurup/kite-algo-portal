@@ -5,7 +5,7 @@ import StrategiesTab from './StrategiesTab.jsx';
 import AutoHedgerTab from './AutoHedgerTab.jsx';
 import BacktestRecoveryTab from './BacktestRecoveryTab.jsx';
 import OpsControlTab from './OpsControlTab.jsx';
-
+import TickCollectorTab from './TickCollectorTab.jsx';
 
 
 const API_BASE = import.meta.env.VITE_API_BASE || '/api';
@@ -317,8 +317,14 @@ export default function App() {
           className={`tab-btn ${activeTab === 'ops' ? 'active' : ''}`}
           onClick={() => setActiveTab('ops')}
         >
-          Ops &amp; Alerts
+           Ops &amp; Alerts
         </button>
+       <button
+          className={`tab-btn ${activeTab === 'ticks' ? 'active' : ''}`}
+          onClick={() => setActiveTab('ticks')}
+        >
+           Tick Recorder
+      </button>
       </nav>
 
       {activeTab === 'user' && (
@@ -372,6 +378,8 @@ export default function App() {
       {activeTab === 'dashboard' && <DashboardTab apiBase={API_BASE} />}
       {activeTab === 'signals' && <SignalsTab apiBase={API_BASE} />}
       {activeTab === 'ops' && <OpsControlTab apiBase={API_BASE} />}
+      {activeTab === 'ticks' && <TickCollectorTab apiBase={API_BASE} />}
+
     </div>
   );
 }

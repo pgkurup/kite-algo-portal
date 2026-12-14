@@ -58,8 +58,9 @@ from backtester import backtest_engine, BacktestRequest
 from scheduler_engine import scheduler_engine
 from alert_service import alert_service
 from risk_engine import check_daily_loss_guardrail
-
-
+from fastapi import Response
+from pydantic import BaseModel
+from tick_collector import market_data_storage, tick_collector
 
 def _boot_live_services():
     """Starts KiteTicker and syncs instruments/reconciler when a valid session exists."""
@@ -97,6 +98,7 @@ async def periodic_risk_watchdog_loop(interval_seconds: int = 2):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    market_data_storage.init_schema()
     market_data.set_event_loop(asyncio.get_running_loop())
     strategy_engine.initialize()
     recovery_engine.run_recovery(trigger_type="BOOT", halt_on_drift=True)
@@ -676,9 +678,38 @@ def api_search_instruments(q: str, exchange: str | None = None, limit: int = 25)
 
 @app.get("/api/instruments/option-chain")
 def api_option_chain(underlying: str = "NIFTY", expiry: str | None = None):
-    expiries = get_option_expiries(underlying)
-    chain = get_option_chain(underlying, expiry=expiry)
-    return {"underlying": underlying.upper(), "expiries": expiries, "chain": chain}
+    u = underlying.upper()
+    expiries = get_option_expiries(u)
+    chain = get_option_chain(u, expiry=expiry)
+
+    spot_ltp = None
+    spot_symbol = "NIFTY BANK" if u == "BANKNIFTY" else "NIFTY 50"
+    spot_inst = lookup_instrument("NSE", spot_symbol)
+    if spot_inst:
+        tok = int(spot_inst["instrument_token"])
+        cached = market_data.get_tick(tok)
+        if cached and cached.get("ltp"):
+            spot_ltp = float(cached["ltp"])
+        else:
+            try:
+                kite = get_kite_client()
+                q = kite.quote([f"NSE:{spot_symbol}"]).get(f"NSE:{spot_symbol}", {})
+                if q.get("last_price"):
+                    spot_ltp = float(q["last_price"])
+            except Exception:
+                pass
+
+    step = 100 if u == "BANKNIFTY" else 50
+    atm_strike = round(spot_ltp / step) * step if spot_ltp else None
+
+    return {
+        "underlying": u,
+        "spot": spot_ltp,
+        "atm_strike": atm_strike,
+        "expiries": expiries,
+        "chain": chain,
+    }
+
 
 
 @app.get("/api/signals")
@@ -805,3 +836,64 @@ def api_send_test_alert(req: TestAlertRequest):
 @app.get("/api/ops/alerts/logs")
 def api_get_alert_logs(limit: int = 30):
     return {"logs": alert_service.list_logs(limit=limit)}
+# --- Live Market Tick Recorder Endpoints ---
+
+class TickContractItem(BaseModel):
+    instrument_token: int
+    trading_symbol: str
+    instrument_role: str
+
+
+class TickContractsRequest(BaseModel):
+    ce_token: int | None = None
+    ce_symbol: str | None = None
+    pe_token: int | None = None
+    pe_symbol: str | None = None
+    contracts: list[TickContractItem] | None = None
+
+
+@app.get("/api/ticks/status")
+def get_tick_recorder_status():
+    return tick_collector.status()
+
+
+@app.post("/api/ticks/contracts")
+def set_tick_contracts(req: TickContractsRequest):
+    subs = tick_collector.configure_contracts(
+        ce_token=req.ce_token,
+        ce_symbol=req.ce_symbol,
+        pe_token=req.pe_token,
+        pe_symbol=req.pe_symbol,
+        contracts=[c.model_dump() for c in req.contracts] if req.contracts else None,
+    )
+    return {"subscriptions": subs}
+
+
+@app.post("/api/ticks/start")
+def start_tick_recording():
+    return tick_collector.start_recording()
+
+
+@app.post("/api/ticks/stop")
+def stop_tick_recording():
+    return tick_collector.stop_recording()
+
+
+@app.get("/api/ticks/export")
+def export_ticks_csv(
+    date_from: str,
+    date_to: str,
+    selection: str = "COMBINED",
+    trading_symbol: str | None = None,
+):
+    filename, csv_text = market_data_storage.export_csv(
+        date_from=date_from,
+        date_to=date_to,
+        selection=selection,
+        trading_symbol=trading_symbol,
+    )
+    return Response(
+        content=csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

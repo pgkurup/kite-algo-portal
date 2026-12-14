@@ -12,6 +12,7 @@ services:
     environment:
       - TZ=Asia/Kolkata
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
+      - TIMESCALE_DSN=postgresql://kite_ticks:kite_ticks_secret@kite-timescaledb:5432/market_data
     command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 
   frontend:
@@ -30,3 +31,21 @@ services:
     depends_on:
       - backend
 
+  timescaledb:
+    image: docker.io/timescale/timescaledb:latest-pg16
+    container_name: kite-timescaledb
+    userns_mode: keep-id
+    user: "1000:1000"
+    shm_size: 512mb
+    environment:
+      POSTGRES_USER: kite_ticks
+      POSTGRES_PASSWORD: kite_ticks_secret
+      POSTGRES_DB: market_data
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ./data/timescaledb:/var/lib/postgresql/data:Z
+    tmpfs:
+      - /run/postgresql:rw,noexec,nosuid,size=64m
+    restart: unless-stopped
