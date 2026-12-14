@@ -258,12 +258,14 @@ class NiftyCandleMomentumOptions(BaseStrategy):
     name = "NIFTY 1-Min Candle Options Momentum"
     description = (
         "Monitors NIFTY 50 1-minute candles during market hours (09:16–15:00 IST); "
-        "buys ATM weekly CE/PE on directional candle breakouts with tick-level SL/TP and time exit."
+        "buys ATM weekly CE/PE on directional candle breakouts with tick-level SL/TP, "
+        "optional candle-hold exit (0 = disabled), and configurable IST auto-exit time."
     )
     default_params = {
         "lots": 1,
         "min_candle_pts": 18.0,
         "hold_candles": 3,
+        "auto_exit_time": "15:15",  # HH:MM in IST; leave empty "" to disable
         "target_pct": 12.0,
         "sl_pct": 6.0,
         "cooldown_candles": 2,
@@ -319,10 +321,41 @@ class NiftyCandleMomentumOptions(BaseStrategy):
             else:
                 dt = datetime.now(timezone.utc)
             ist_minutes = ((dt.hour * 60 + dt.minute) + 330) % 1440
-            # 09:16 IST (556) to 15:00 IST (900)
-            return 556 <= ist_minutes <= 900
+
+            # Stop opening new trades at or after auto_exit_time (capped at 15:00 IST = 900)
+            end_minutes = 900
+            exit_str = str(self.params.get("auto_exit_time") or "").strip()
+            if exit_str and ":" in exit_str:
+                hh, mm = map(int, exit_str.split(":")[:2])
+                end_minutes = min(end_minutes, hh * 60 + mm)
+
+            # 09:16 IST (556) up to strictly before end_minutes
+            return 556 <= ist_minutes < end_minutes
         except Exception:
             return True
+
+        
+    def _is_past_auto_exit_time(self, ts_val: Any = None) -> bool:
+        exit_str = str(self.params.get("auto_exit_time") or "").strip()
+        if not exit_str or ":" not in exit_str:
+            return False
+        try:
+            hh, mm = map(int, exit_str.split(":")[:2])
+            target_ist_mins = hh * 60 + mm
+
+            if isinstance(ts_val, datetime):
+                dt = ts_val if ts_val.tzinfo else ts_val.replace(tzinfo=timezone.utc)
+                dt = dt.astimezone(timezone.utc)
+            elif ts_val:
+                dt = datetime.fromisoformat(str(ts_val).replace("Z", "+00:00"))
+                dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+            else:
+                dt = datetime.now(timezone.utc)
+
+            ist_minutes = ((dt.hour * 60 + dt.minute) + 330) % 1440
+            return ist_minutes >= target_ist_mins
+        except Exception:
+            return False
 
 
     def _close_open_option(self, reason: str, exit_price: float = 0.0) -> None:
@@ -349,6 +382,18 @@ class NiftyCandleMomentumOptions(BaseStrategy):
     def on_tick(self, tick: dict) -> None:
         if not self._open_option_symbol or self._open_entry_price <= 0:
             return
+
+        # Check scheduled intraday auto-exit on any subscribed tick (NIFTY or Option)
+        tick_ts = tick.get("exchange_timestamp") or tick.get("timestamp")
+        if self._is_past_auto_exit_time(tick_ts):
+            tok = int(tick.get("instrument_token") or 0)
+            exit_px = float(tick.get("ltp") or 0.0) if tok == self._open_option_token else 0.0
+            self._close_open_option(
+                f"Auto Exit ({self.params.get('auto_exit_time')} IST)",
+                exit_price=exit_px,
+            )
+            return
+
         tok = int(tick.get("instrument_token") or 0)
         if self._open_option_token and tok != self._open_option_token:
             return
@@ -369,10 +414,15 @@ class NiftyCandleMomentumOptions(BaseStrategy):
         if self._nifty_token and int(candle["instrument_token"]) != self._nifty_token:
             return
 
-        # Manage existing option position hold duration
+        # Manage existing option position
         if self._open_option_symbol:
+            if self._is_past_auto_exit_time(candle.get("minute")):
+                self._close_open_option(f"Auto Exit ({self.params.get('auto_exit_time')} IST)")
+                return
+
             self._candles_held += 1
-            if self._candles_held >= int(self.params.get("hold_candles", 3)):
+            hold_limit = int(self.params.get("hold_candles", 3))
+            if hold_limit > 0 and self._candles_held >= hold_limit:
                 self._close_open_option("Time Exit")
             return
 
@@ -382,6 +432,7 @@ class NiftyCandleMomentumOptions(BaseStrategy):
 
         if not self._is_within_market_window(candle.get("minute")):
             return
+
 
         body = float(candle["close"]) - float(candle["open"])
         min_pts = float(self.params.get("min_candle_pts", 18.0))

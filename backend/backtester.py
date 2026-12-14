@@ -524,10 +524,25 @@ class BacktestEngine:
 
                         ledger.update_mark(opt_sym, opt_px)
                         if opt_tok:
-                            strat.on_tick({"instrument_token": opt_tok, "ltp": opt_px, "volume": vol})
+                            strat.on_tick(
+                                {
+                                    "instrument_token": opt_tok,
+                                    "ltp": opt_px,
+                                    "volume": vol,
+                                    "timestamp": ts,
+                                }
+                            )
 
                     strat.ticks_processed += 1
-                    strat.on_tick({"instrument_token": token, "ltp": px, "volume": vol})
+                    strat.on_tick(
+                        {
+                            "instrument_token": token,
+                            "ltp": px,
+                            "volume": vol,
+                            "timestamp": ts,
+                        }
+                    )
+
 
                 strat.on_candle(
                     {
