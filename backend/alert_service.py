@@ -156,19 +156,41 @@ class AlertService:
             if resp.status >= 400:
                 raise RuntimeError(f"HTTP {resp.status}")
 
+    @staticmethod
+    def _escape_md(text: str) -> str:
+        for ch in ("_", "*", "`", "["):
+            text = text.replace(ch, f"\\{ch}")
+        return text
+
     def _send_telegram(self, token: str, chat_id: str, title: str, message: str, severity: str):
         emoji = _SEVERITY_EMOJI.get(severity.upper(), "ℹ️")
-        text = f"{emoji} *{title}*\n{message}"
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        self._post_json(
-            url,
-            {
-                "chat_id": chat_id,
-                "text": text,
-                "parse_mode": "Markdown",
-                "disable_web_page_preview": True,
-            },
-        )
+        safe_title = self._escape_md(str(title))
+        safe_msg = self._escape_md(str(message))
+        text = f"{emoji} *{safe_title}*\n{safe_msg}"
+        url = f"https://telegram.org{token}/sendMessage"
+        try:
+            self._post_json(
+                url,
+                {
+                    "chat_id": chat_id,
+                    "text": text,
+                    "parse_mode": "Markdown",
+                    "disable_web_page_preview": True,
+                },
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400:
+                self._post_json(
+                    url,
+                    {
+                        "chat_id": chat_id,
+                        "text": f"{emoji} {title}\n{message}",
+                        "disable_web_page_preview": True,
+                    },
+                )
+            else:
+                raise
+
 
     def _send_discord(self, webhook_url: str, title: str, message: str, severity: str, event_type: str):
         sev = severity.upper()
