@@ -448,16 +448,22 @@ class NiftyCandleMomentumOptions(BaseStrategy):
         lot_size = int(contract.get("lot_size") or 65)
         qty = lot_size * max(1, int(self.params.get("lots", 1)))
         opt_token = int(contract["instrument_token"])
-        market_data.subscribe([opt_token])
+        self._open_option_token = opt_token
+        strategy_engine.refresh_subscriptions()
 
-        res = self.submit_signal(
-            exchange="NFO",
-            tradingsymbol=contract["tradingsymbol"],
-            transaction_type="BUY",
-            quantity=qty,
-            product=product,
-            reason=f"Breakout ({body:+.1f} pts)",
-        )
+        try:
+            res = self.submit_signal(
+                exchange="NFO",
+                tradingsymbol=contract["tradingsymbol"],
+                transaction_type="BUY",
+                quantity=qty,
+                product=product,
+                reason=f"Breakout ({body:+.1f} pts)",
+            )
+        except Exception:
+            self._open_option_token = None
+            strategy_engine.refresh_subscriptions()
+            raise
 
         fill_px = float(res.get("average_price") or 0.0)
         if fill_px <= 0:
@@ -558,6 +564,13 @@ class StrategyEngine:
                     self._sub_map.setdefault(clean_tok, set()).add(sid)
                     all_tokens.add(clean_tok)
         return list(all_tokens)
+
+    def refresh_subscriptions(self) -> None:
+        with self._lock:
+            tokens = self._rebuild_subscriptions_unlocked()
+        if tokens:
+            market_data.subscribe(tokens)
+
 
     def _activate_strategy_unlocked(self, strat: BaseStrategy) -> None:
         current_mode = get_trading_mode()
