@@ -1,7 +1,5 @@
 import csv
-import hashlib
 import io
-import json
 import os
 import queue
 import threading
@@ -15,7 +13,6 @@ from psycopg_pool import ConnectionPool
 
 from auth_service import load_session
 from database import log_audit_event
-
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -50,7 +47,7 @@ def _fmt_ist(val: Any) -> str:
 
 
 class MarketDataStorage:
-    """Separate PostgreSQL / TimescaleDB storage service for full-depth market ticks."""
+    """Separate PostgreSQL / TimescaleDB storage service for slim market ticks."""
 
     def __init__(self, dsn: str = TIMESCALE_DSN):
         self.dsn = dsn
@@ -64,23 +61,16 @@ class MarketDataStorage:
                 """
                 CREATE TABLE IF NOT EXISTS market_ticks (
                     id BIGSERIAL,
-                    tick_hash VARCHAR(64) NOT NULL,
                     instrument_token BIGINT NOT NULL,
                     trading_symbol VARCHAR(64) NOT NULL,
                     instrument_role VARCHAR(16) NOT NULL,
                     exchange_timestamp TIMESTAMPTZ NOT NULL,
-                    received_at TIMESTAMPTZ NOT NULL,
                     last_trade_time TIMESTAMPTZ NULL,
                     last_price NUMERIC(14, 4) NOT NULL,
-                    last_traded_quantity BIGINT NULL,
-                    volume_traded BIGINT NULL,
                     best_bid_price NUMERIC(14, 4) NULL,
-                    best_bid_qty BIGINT NULL,
                     best_ask_price NUMERIC(14, 4) NULL,
-                    best_ask_qty BIGINT NULL,
-                    depth_json JSONB NULL,
                     open_interest BIGINT NULL,
-                    PRIMARY KEY (tick_hash, exchange_timestamp)
+                    PRIMARY KEY (id, exchange_timestamp)
                 );
                 """
             )
@@ -94,6 +84,53 @@ class MarketDataStorage:
                 );
                 """
             )
+
+            # In-place migration for existing hypertables with legacy columns
+            has_legacy_cols = conn.execute(
+                """
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_name = 'market_ticks'
+                  AND column_name IN (
+                      'tick_hash', 'received_at', 'last_traded_quantity',
+                      'volume_traded', 'best_bid_qty', 'best_ask_qty', 'depth_json'
+                  )
+                LIMIT 1;
+                """
+            ).fetchone()
+            if has_legacy_cols:
+                conn.execute("DROP INDEX IF EXISTS idx_market_ticks_received_at;")
+                conn.execute(
+                    """
+                    DO $$
+                    BEGIN
+                        IF EXISTS (
+                            SELECT 1
+                            FROM information_schema.columns
+                            WHERE table_name = 'market_ticks'
+                              AND column_name = 'tick_hash'
+                        ) THEN
+                            ALTER TABLE market_ticks
+                                DROP CONSTRAINT IF EXISTS market_ticks_pkey;
+                            ALTER TABLE market_ticks
+                                ADD PRIMARY KEY (id, exchange_timestamp);
+                        END IF;
+                    END $$;
+                    """
+                )
+                conn.execute(
+                    """
+                    ALTER TABLE market_ticks
+                        DROP COLUMN IF EXISTS tick_hash,
+                        DROP COLUMN IF EXISTS received_at,
+                        DROP COLUMN IF EXISTS last_traded_quantity,
+                        DROP COLUMN IF EXISTS volume_traded,
+                        DROP COLUMN IF EXISTS best_bid_qty,
+                        DROP COLUMN IF EXISTS best_ask_qty,
+                        DROP COLUMN IF EXISTS depth_json;
+                    """
+                )
+
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_market_ticks_token_exch_ts
@@ -106,25 +143,27 @@ class MarketDataStorage:
                 ON market_ticks (trading_symbol, exchange_timestamp DESC);
                 """
             )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_market_ticks_received_at
-                ON market_ticks (received_at DESC);
-                """
-            )
             conn.commit()
+
+        # Reclaim disk space after dropping legacy columns (requires autocommit)
+        if has_legacy_cols:
+            with self._pool.connection() as conn:
+                conn.autocommit = True
+                try:
+                    conn.execute("VACUUM FULL market_ticks;")
+                finally:
+                    conn.autocommit = False
+
     def insert_batch(self, rows: list[tuple[Any, ...]]) -> int:
         if not rows or not self._pool:
             return 0
         sql = """
             INSERT INTO market_ticks (
-                tick_hash, instrument_token, trading_symbol, instrument_role,
-                exchange_timestamp, received_at, last_trade_time, last_price,
-                last_traded_quantity, volume_traded, best_bid_price, best_bid_qty,
-                best_ask_price, best_ask_qty, depth_json, open_interest
+                instrument_token, trading_symbol, instrument_role,
+                exchange_timestamp, last_trade_time, last_price,
+                best_bid_price, best_ask_price, open_interest
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
-            ON CONFLICT (tick_hash, exchange_timestamp) DO NOTHING;
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s);
         """
         with self._pool.connection() as conn:
             with conn.cursor() as cur:
@@ -155,7 +194,6 @@ class MarketDataStorage:
             "(exchange_timestamp AT TIME ZONE 'Asia/Kolkata')::date >= %s::date",
             "(exchange_timestamp AT TIME ZONE 'Asia/Kolkata')::date <= %s::date",
         ]
-
         params: list[Any] = [date_from, date_to]
 
         if sel in ("SPOT", "CE", "PE"):
@@ -169,9 +207,8 @@ class MarketDataStorage:
         query = f"""
             SELECT
                 id, instrument_token, trading_symbol, instrument_role,
-                exchange_timestamp, received_at, last_trade_time, last_price,
-                last_traded_quantity, volume_traded, best_bid_price, best_bid_qty,
-                best_ask_price, best_ask_qty, depth_json, open_interest
+                exchange_timestamp, last_trade_time, last_price,
+                best_bid_price, best_ask_price, open_interest
             FROM market_ticks
             WHERE {' AND '.join(where_clauses)}
             ORDER BY exchange_timestamp ASC, id ASC;
@@ -186,16 +223,10 @@ class MarketDataStorage:
                 "trading_symbol",
                 "instrument_role",
                 "exchange_timestamp",
-                "received_at",
                 "last_trade_time",
                 "last_price",
-                "last_traded_quantity",
-                "volume_traded",
                 "best_bid_price",
-                "best_bid_qty",
                 "best_ask_price",
-                "best_ask_qty",
-                "depth_json",
                 "open_interest",
             ]
         )
@@ -207,105 +238,61 @@ class MarketDataStorage:
                     out = list(row)
                     out[4] = _fmt_ist(out[4])
                     out[5] = _fmt_ist(out[5])
-                    out[6] = _fmt_ist(out[6])
-                    if out[14] is not None and not isinstance(out[14], str):
-                        out[14] = json.dumps(out[14])
                     writer.writerow(out)
 
-
         return filename, buf.getvalue()
-class TickPacketParser:
-    """Dedicated parsers for Kite index packets vs. full-depth option packets."""
 
-    @staticmethod
-    def _compute_hash(
-        token: int,
-        exch_ts: datetime,
-        ltt: datetime | None,
-        vol: int | None,
-        ltp: float,
-        bid_px: float | None,
-        ask_px: float | None,
-        oi: int | None,
-    ) -> str:
-        raw = (
-            f"{token}|{exch_ts.isoformat()}|{ltt.isoformat() if ltt else ''}|"
-            f"{vol or 0}|{ltp:.4f}|{bid_px or 0:.4f}|{ask_px or 0:.4f}|{oi or 0}"
-        )
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+class TickPacketParser:
+    """Dedicated parsers for Kite index packets vs. option packets (slim fields)."""
 
     @classmethod
     def parse_index_packet(
-        cls, tick: dict[str, Any], symbol: str, received_at: datetime
+        cls, tick: dict[str, Any], symbol: str, fallback_ts: datetime
     ) -> tuple[Any, ...]:
         token = int(tick["instrument_token"])
         ltp = float(tick["last_price"])
-        exch_ts = _to_ist_dt(tick.get("exchange_timestamp")) or received_at
-        tick_hash = cls._compute_hash(token, exch_ts, None, None, ltp, None, None, None)
+        exch_ts = _to_ist_dt(tick.get("exchange_timestamp")) or fallback_ts
 
         return (
-            tick_hash,
             token,
             symbol,
             "SPOT",
             exch_ts,
-            received_at,
             None,   # last_trade_time (not present on index ticks)
             ltp,
-            None,   # last_traded_quantity
-            None,   # volume_traded
             None,   # best_bid_price
-            None,   # best_bid_qty
             None,   # best_ask_price
-            None,   # best_ask_qty
-            None,   # depth_json
             None,   # open_interest
         )
 
     @classmethod
     def parse_option_packet(
-        cls, tick: dict[str, Any], symbol: str, role: str, received_at: datetime
+        cls, tick: dict[str, Any], symbol: str, role: str, fallback_ts: datetime
     ) -> tuple[Any, ...]:
         token = int(tick["instrument_token"])
         ltp = float(tick["last_price"])
-        ltq = int(tick.get("last_traded_quantity") or 0)
-        vol = int(tick.get("volume_traded") or tick.get("volume") or 0)
         oi = int(tick.get("oi") or 0)
 
-        exch_ts = _to_ist_dt(tick.get("exchange_timestamp")) or received_at
+        exch_ts = _to_ist_dt(tick.get("exchange_timestamp")) or fallback_ts
         ltt = _to_ist_dt(tick.get("last_trade_time"))
-
 
         depth = tick.get("depth") or {}
         buys = depth.get("buy") or []
         sells = depth.get("sell") or []
 
         best_bid_px = float(buys[0]["price"]) if buys else None
-        best_bid_qty = int(buys[0]["quantity"]) if buys else None
         best_ask_px = float(sells[0]["price"]) if sells else None
-        best_ask_qty = int(sells[0]["quantity"]) if sells else None
-
-        depth_payload = json.dumps({"buy": buys[:5], "sell": sells[:5]})
-        tick_hash = cls._compute_hash(
-            token, exch_ts, ltt, vol, ltp, best_bid_px, best_ask_px, oi
-        )
 
         return (
-            tick_hash,
             token,
             symbol,
             role,
             exch_ts,
-            received_at,
             ltt,
             ltp,
-            ltq,
-            vol,
             best_bid_px,
-            best_bid_qty,
             best_ask_px,
-            best_ask_qty,
-            depth_payload,
             oi,
         )
 def _parse_hhmm(value: str) -> dt_time:
@@ -335,11 +322,11 @@ class LiveTickCollectionEngine:
         self._stop_event = threading.Event()
 
         self.is_recording = False
-        self.is_streaming = False                           
-        self.start_time_str = "09:00"                          
-        self.stop_time_str = "15:30"                           
-        self._start_time: dt_time = _parse_hhmm(self.start_time_str)  
-        self._stop_time: dt_time = _parse_hhmm(self.stop_time_str)   
+        self.is_streaming = False
+        self.start_time_str = "09:00"
+        self.stop_time_str = "15:30"
+        self._start_time: dt_time = _parse_hhmm(self.start_time_str)
+        self._stop_time: dt_time = _parse_hhmm(self.stop_time_str)
         self.ticks_received = 0
         self.ticks_persisted = 0
         self.last_error: str | None = None
@@ -389,7 +376,10 @@ class LiveTickCollectionEngine:
         kws.connect(threaded=True)
         self._kws = kws
         self.is_streaming = True
-        log_audit_event("TICK_STREAM_CONNECTED", f"Connected inside {self.start_time_str}-{self.stop_time_str} IST")
+        log_audit_event(
+            "TICK_STREAM_CONNECTED",
+            f"Connected inside {self.start_time_str}-{self.stop_time_str} IST",
+        )
 
     def _disconnect_ws(self, reason: str = "Outside configured time window") -> None:
         was_streaming = self.is_streaming or self._kws is not None
@@ -411,7 +401,9 @@ class LiveTickCollectionEngine:
                 if not self.is_streaming:
                     self._connect_ws()
             elif self.is_streaming:
-                self._disconnect_ws(f"Scheduled pause outside {self.start_time_str}-{self.stop_time_str} IST")
+                self._disconnect_ws(
+                    f"Scheduled pause outside {self.start_time_str}-{self.stop_time_str} IST"
+                )
 
     def _schedule_watcher(self) -> None:
         while not self._stop_event.is_set():
@@ -420,7 +412,6 @@ class LiveTickCollectionEngine:
             except Exception as exc:
                 self.last_error = f"Schedule watcher error: {exc}"
             self._stop_event.wait(timeout=1.0)
-
 
     def configure_contracts(
         self,
@@ -462,7 +453,6 @@ class LiveTickCollectionEngine:
 
             return dict(self._subscriptions)
 
-
     def start_recording(self) -> dict[str, Any]:
         with self._lock:
             if self.is_recording:
@@ -494,7 +484,6 @@ class LiveTickCollectionEngine:
             )
             return self.status()
 
-
     def stop_recording(self) -> dict[str, Any]:
         with self._lock:
             if not self.is_recording:
@@ -513,7 +502,6 @@ class LiveTickCollectionEngine:
         log_audit_event("TICK_RECORDER_STOPPED", f"Total persisted ticks: {self.ticks_persisted}")
         return self.status()
 
-
     def _on_connect(self, ws, response) -> None:
         with self._lock:
             tokens = list(self._subscriptions.keys())
@@ -522,9 +510,8 @@ class LiveTickCollectionEngine:
             ws.set_mode(ws.MODE_FULL, tokens)
 
     def _on_ticks(self, ws, ticks: list[dict[str, Any]]) -> None:
-        received_at = datetime.now(IST)
-        received_at = datetime.now(IST)
-        if not self.is_recording or not self._is_within_window(received_at):
+        now_ist = datetime.now(IST)
+        if not self.is_recording or not self._is_within_window(now_ist):
             return
         for tick in ticks:
             token = int(tick.get("instrument_token", 0))
@@ -534,10 +521,10 @@ class LiveTickCollectionEngine:
 
             try:
                 if token == NIFTY_SPOT_TOKEN or tick.get("tradable") is False:
-                    row = TickPacketParser.parse_index_packet(tick, meta["symbol"], received_at)
+                    row = TickPacketParser.parse_index_packet(tick, meta["symbol"], now_ist)
                 else:
                     row = TickPacketParser.parse_option_packet(
-                        tick, meta["symbol"], meta["role"], received_at
+                        tick, meta["symbol"], meta["role"], now_ist
                     )
                 self._queue.put_nowait(row)
                 self.ticks_received += 1
