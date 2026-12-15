@@ -58,7 +58,7 @@ from backtester import backtest_engine, BacktestRequest
 from local_tick_backtester import local_tick_backtester
 from scheduler_engine import scheduler_engine
 from alert_service import alert_service
-from risk_engine import check_daily_loss_guardrail
+from risk_engine import check_daily_loss_guardrail, _ensure_ist_daily_rollover
 from fastapi import Response
 from pydantic import BaseModel
 from tick_collector import market_data_storage, tick_collector
@@ -90,11 +90,12 @@ def _boot_live_services():
 async def periodic_risk_watchdog_loop(interval_seconds: int = 2):
     while True:
         try:
+            await asyncio.to_thread(_ensure_ist_daily_rollover, "PAPER")
+            await asyncio.to_thread(_ensure_ist_daily_rollover, "LIVE")
             await asyncio.to_thread(check_daily_loss_guardrail, True)
         except Exception as exc:
             log_audit_event("RISK_WATCHDOG_ERROR", f"Risk watchdog error: {exc}", severity="ERROR")
         await asyncio.sleep(interval_seconds)
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
