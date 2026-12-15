@@ -868,10 +868,34 @@ def set_tick_contracts(req: TickContractsRequest):
     )
     return {"subscriptions": subs}
 
+class TickScheduleRequest(BaseModel):
+    start_time: str | None = None
+    stop_time: str | None = None
+
+
+@app.post("/api/ticks/schedule")
+def set_tick_schedule(req: TickScheduleRequest):
+    try:
+        return tick_collector.configure_schedule(
+            start_time=req.start_time,
+            stop_time=req.stop_time,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
 
 @app.post("/api/ticks/start")
-def start_tick_recording():
-    return tick_collector.start_recording()
+def start_tick_recording(req: TickScheduleRequest | None = None):
+    try:
+        if req and (req.start_time or req.stop_time):
+            tick_collector.configure_schedule(
+                start_time=req.start_time,
+                stop_time=req.stop_time,
+            )
+        return tick_collector.start_recording()
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
 
 
 @app.post("/api/ticks/stop")
@@ -897,3 +921,4 @@ def export_ticks_csv(
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+

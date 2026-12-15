@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 const OFFSET_STEPS = Array.from({ length: 11 }, (_, i) => i * 50);
 
@@ -6,12 +6,21 @@ const OFFSET_STEPS = Array.from({ length: 11 }, (_, i) => i * 50);
 export default function TickCollectorTab({ apiBase = "/api" }) {
   const [status, setStatus] = useState({
     is_recording: false,
+    is_streaming: false,
+    within_window: false,
+    start_time: "09:00",
+    stop_time: "15:30",
     subscriptions: {},
     ticks_received: 0,
     ticks_persisted: 0,
     queue_depth: 0,
     last_error: null,
   });
+
+  const [startTime, setStartTime] = useState("09:00");
+  const [stopTime, setStopTime] = useState("15:30");
+  const scheduleInitRef = useRef(false);
+
 
   const [expiryList, setExpiryList] = useState([]);
   const [selectedExpiry, setSelectedExpiry] = useState("");
@@ -40,6 +49,11 @@ export default function TickCollectorTab({ apiBase = "/api" }) {
       if (res.ok) {
         const data = await res.json();
         setStatus(data);
+        if (!scheduleInitRef.current && data.start_time && data.stop_time) {
+          setStartTime(data.start_time);
+          setStopTime(data.stop_time);
+          scheduleInitRef.current = true;
+        }
       }
     } catch (err) {
       console.error("Failed to fetch tick status:", err);
@@ -93,6 +107,33 @@ export default function TickCollectorTab({ apiBase = "/api" }) {
       return c.instrument_type === "CE" || c.instrument_type === "PE";
     })
     .sort((a, b) => Number(a.strike) - Number(b.strike) || a.instrument_type.localeCompare(b.instrument_type));
+
+  const handleApplySchedule = async () => {
+    if (!startTime || !stopTime) {
+      setToast("Please select both start and stop times.");
+      return;
+    }
+    setBusy(true);
+    setToast("");
+    try {
+      const res = await fetch(`${apiBase}/ticks/schedule`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ start_time: startTime, stop_time: stopTime }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      const updated = await res.json();
+      setStatus(updated);
+      setStartTime(updated.start_time);
+      setStopTime(updated.stop_time);
+      setToast(`Collection window set to ${updated.start_time} – ${updated.stop_time} IST.`);
+    } catch (err) {
+      setToast(`Schedule error: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleApplyContracts = async () => {
     if (matchedContracts.length === 0) {
       setToast("No option contracts matched the selected ATM range.");
@@ -128,24 +169,36 @@ export default function TickCollectorTab({ apiBase = "/api" }) {
     setBusy(true);
     setToast("");
     try {
-      const endpoint = status.is_recording
+      const isStopping = status.is_recording;
+      const endpoint = isStopping
         ? `${apiBase}/ticks/stop`
         : `${apiBase}/ticks/start`;
-      const res = await fetch(endpoint, { method: "POST" });
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: isStopping
+          ? undefined
+          : JSON.stringify({ start_time: startTime, stop_time: stopTime }),
+      });
       if (!res.ok) throw new Error(await res.text());
       const updated = await res.json();
       setStatus(updated);
-      setToast(
-        updated.is_recording
-          ? "Live tick recording started."
-          : "Live tick recording stopped."
-      );
+      if (updated.is_recording) {
+        setToast(
+          updated.is_streaming
+            ? `Live tick recording started (${updated.start_time}–${updated.stop_time} IST).`
+            : `Recorder armed. Waiting for ${updated.start_time}–${updated.stop_time} IST window.`
+        );
+      } else {
+        setToast("Live tick recording stopped.");
+      }
     } catch (err) {
       setToast(`Recorder error: ${err.message}`);
     } finally {
       setBusy(false);
     }
   };
+
 
   const handleDownloadCsv = () => {
     const params = new URLSearchParams({
@@ -210,8 +263,18 @@ export default function TickCollectorTab({ apiBase = "/api" }) {
       <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "12px", marginBottom: "20px" }}>
         <div style={{ background: "#111827", padding: "12px", borderRadius: "8px", border: "1px solid #1f2937" }}>
           <div style={{ fontSize: "12px", color: "#9ca3af" }}>Recorder State</div>
-          <div style={{ fontSize: "18px", fontWeight: 700, color: status.is_recording ? "#4ade80" : "#f87171", marginTop: "4px" }}>
-            {status.is_recording ? "RECORDING" : "STOPPED"}
+          <div
+            style={{
+              fontSize: "16px",
+              fontWeight: 700,
+              color: !status.is_recording ? "#f87171" : status.is_streaming ? "#4ade80" : "#fbbf24",
+              marginTop: "4px",
+            }}
+          >
+            {!status.is_recording ? "STOPPED" : status.is_streaming ? "RECORDING (LIVE)" : "WAITING FOR WINDOW"}
+          </div>
+          <div style={{ fontSize: "11px", color: "#9ca3af", marginTop: "2px" }}>
+            Window: {status.start_time} – {status.stop_time} IST
           </div>
         </div>
         <div style={{ background: "#111827", padding: "12px", borderRadius: "8px", border: "1px solid #1f2937" }}>
@@ -225,6 +288,48 @@ export default function TickCollectorTab({ apiBase = "/api" }) {
         <div style={{ background: "#111827", padding: "12px", borderRadius: "8px", border: "1px solid #1f2937" }}>
           <div style={{ fontSize: "12px", color: "#9ca3af" }}>Write Queue Depth</div>
           <div style={{ fontSize: "18px", fontWeight: 700, marginTop: "4px" }}>{status.queue_depth}</div>
+        </div>
+      </div>
+      <div style={{ background: "#111827", padding: "16px", borderRadius: "8px", border: "1px solid #1f2937", marginBottom: "20px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
+          <h3 style={{ margin: 0, fontSize: "15px" }}>Collection Time Window (IST)</h3>
+          <span style={{ fontSize: "12px", color: status.within_window ? "#4ade80" : "#fbbf24" }}>
+            {status.within_window ? "Inside Active Window" : "Outside Active Window"}
+          </span>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 2fr auto", gap: "12px", alignItems: "end" }}>
+          <div>
+            <label style={{ display: "block", fontSize: "12px", color: "#9ca3af", marginBottom: "4px" }}>Start Time (IST)</label>
+            <input
+              type="time"
+              value={startTime}
+              onChange={(e) => setStartTime(e.target.value)}
+              style={selectStyle}
+            />
+          </div>
+
+          <div>
+            <label style={{ display: "block", fontSize: "12px", color: "#9ca3af", marginBottom: "4px" }}>Stop Time (IST)</label>
+            <input
+              type="time"
+              value={stopTime}
+              onChange={(e) => setStopTime(e.target.value)}
+              style={selectStyle}
+            />
+          </div>
+
+          <div style={{ fontSize: "12px", color: "#9ca3af", paddingBottom: "8px" }}>
+            When armed, auto-connects at <strong>{startTime}</strong> IST and disconnects at <strong>{stopTime}</strong> IST.
+          </div>
+
+          <button
+            onClick={handleApplySchedule}
+            disabled={busy}
+            style={{ padding: "8px 16px", background: "#2563eb", color: "#fff", border: "none", borderRadius: "6px", fontWeight: 600, cursor: "pointer" }}
+          >
+            Apply Window
+          </button>
         </div>
       </div>
       <div style={{ background: "#111827", padding: "16px", borderRadius: "8px", border: "1px solid #1f2937", marginBottom: "20px" }}>

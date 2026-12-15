@@ -6,16 +6,16 @@ import os
 import queue
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, time as dt_time
 from typing import Any
 from zoneinfo import ZoneInfo
-from typing import Any
 
 from kiteconnect import KiteTicker
 from psycopg_pool import ConnectionPool
 
 from auth_service import load_session
 from database import log_audit_event
+
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -308,6 +308,15 @@ class TickPacketParser:
             depth_payload,
             oi,
         )
+def _parse_hhmm(value: str) -> dt_time:
+    parts = value.strip().split(":")
+    if len(parts) not in (2, 3):
+        raise ValueError(f"Invalid time format '{value}'. Expected HH:MM.")
+    return dt_time(
+        hour=int(parts[0]),
+        minute=int(parts[1]),
+        second=int(parts[2]) if len(parts) == 3 else 0,
+    )
 
 
 class LiveTickCollectionEngine:
@@ -322,9 +331,15 @@ class LiveTickCollectionEngine:
         self._queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=50000)
         self._kws: KiteTicker | None = None
         self._writer_thread: threading.Thread | None = None
+        self._scheduler_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
 
         self.is_recording = False
+        self.is_streaming = False                           
+        self.start_time_str = "09:00"                          
+        self.stop_time_str = "15:30"                           
+        self._start_time: dt_time = _parse_hhmm(self.start_time_str)  
+        self._stop_time: dt_time = _parse_hhmm(self.stop_time_str)   
         self.ticks_received = 0
         self.ticks_persisted = 0
         self.last_error: str | None = None
@@ -333,6 +348,79 @@ class LiveTickCollectionEngine:
         self._subscriptions: dict[int, dict[str, str]] = {
             NIFTY_SPOT_TOKEN: {"symbol": NIFTY_SPOT_SYMBOL, "role": "SPOT"}
         }
+
+    def configure_schedule(
+        self, *, start_time: str | None = None, stop_time: str | None = None
+    ) -> dict[str, Any]:
+        with self._lock:
+            parsed_start = _parse_hhmm(start_time or self.start_time_str)
+            parsed_stop = _parse_hhmm(stop_time or self.stop_time_str)
+            if parsed_start == parsed_stop:
+                raise ValueError("Start time and stop time cannot be identical.")
+
+            self.start_time_str = parsed_start.strftime("%H:%M")
+            self.stop_time_str = parsed_stop.strftime("%H:%M")
+            self._start_time = parsed_start
+            self._stop_time = parsed_stop
+
+            if self.is_recording:
+                self._sync_stream_with_schedule()
+            return self.status()
+
+    def _is_within_window(self, now_ist: datetime | None = None) -> bool:
+        current = (now_ist or datetime.now(IST)).timetz().replace(tzinfo=None)
+        if self._start_time < self._stop_time:
+            return self._start_time <= current < self._stop_time
+        return current >= self._start_time or current < self._stop_time
+
+    def _connect_ws(self) -> None:
+        if self.is_streaming and self._kws is not None:
+            return
+        session = load_session()
+        if not session or not session.get("api_key") or not session.get("access_token"):
+            self.last_error = "Cannot connect WebSocket: Kite session not authenticated."
+            return
+        self.last_error = None
+        kws = KiteTicker(session["api_key"], session["access_token"])
+        kws.on_connect = self._on_connect
+        kws.on_ticks = self._on_ticks
+        kws.on_error = self._on_error
+        kws.on_close = self._on_close
+        kws.connect(threaded=True)
+        self._kws = kws
+        self.is_streaming = True
+        log_audit_event("TICK_STREAM_CONNECTED", f"Connected inside {self.start_time_str}-{self.stop_time_str} IST")
+
+    def _disconnect_ws(self, reason: str = "Outside configured time window") -> None:
+        was_streaming = self.is_streaming or self._kws is not None
+        self.is_streaming = False
+        if self._kws:
+            try:
+                self._kws.close()
+            except Exception:
+                pass
+            self._kws = None
+        if was_streaming:
+            log_audit_event("TICK_STREAM_DISCONNECTED", reason)
+
+    def _sync_stream_with_schedule(self) -> None:
+        with self._lock:
+            if not self.is_recording:
+                self._disconnect_ws("Recorder stopped")
+            elif self._is_within_window():
+                if not self.is_streaming:
+                    self._connect_ws()
+            elif self.is_streaming:
+                self._disconnect_ws(f"Scheduled pause outside {self.start_time_str}-{self.stop_time_str} IST")
+
+    def _schedule_watcher(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self._sync_stream_with_schedule()
+            except Exception as exc:
+                self.last_error = f"Schedule watcher error: {exc}"
+            self._stop_event.wait(timeout=1.0)
+
 
     def configure_contracts(
         self,
@@ -363,7 +451,7 @@ class LiveTickCollectionEngine:
             self._subscriptions = new_subs
             new_tokens = set(new_subs.keys())
 
-            if self._kws and self.is_recording:
+            if self._kws and self.is_streaming:
                 to_unsub = list(old_tokens - new_tokens)
                 if to_unsub:
                     self._kws.unsubscribe(to_unsub)
@@ -384,29 +472,28 @@ class LiveTickCollectionEngine:
             if not session or not session.get("api_key") or not session.get("access_token"):
                 raise RuntimeError("Cannot start tick recording: Kite session not authenticated.")
 
-            api_key = session["api_key"]
-            access_token = session["access_token"]
             self._stop_event.clear()
             self.last_error = None
+            self.is_recording = True
 
             self._writer_thread = threading.Thread(
                 target=self._flush_worker, name="TickDBWriter", daemon=True
             )
             self._writer_thread.start()
 
-            self._kws = KiteTicker(api_key, access_token)
-            self._kws.on_connect = self._on_connect
-            self._kws.on_ticks = self._on_ticks
-            self._kws.on_error = self._on_error
-            self._kws.on_close = self._on_close
+            self._sync_stream_with_schedule()
 
-            self._kws.connect(threaded=True)
-            self.is_recording = True
+            self._scheduler_thread = threading.Thread(
+                target=self._schedule_watcher, name="TickScheduleWatcher", daemon=True
+            )
+            self._scheduler_thread.start()
+
             log_audit_event(
                 "TICK_RECORDER_STARTED",
-                f"Subscribed tokens: {list(self._subscriptions.keys())}",
+                f"Window: {self.start_time_str}-{self.stop_time_str} IST | Tokens: {list(self._subscriptions.keys())}",
             )
             return self.status()
+
 
     def stop_recording(self) -> dict[str, Any]:
         with self._lock:
@@ -415,19 +502,17 @@ class LiveTickCollectionEngine:
 
             self.is_recording = False
             self.last_error = None
-            if self._kws:
-                try:
-                    self._kws.close()
-                except Exception:
-                    pass
-                self._kws = None
-
             self._stop_event.set()
-            if self._writer_thread and self._writer_thread.is_alive():
-                self._writer_thread.join(timeout=3.0)
+            self._disconnect_ws("Recorder stopped by user")
 
-            log_audit_event("TICK_RECORDER_STOPPED", f"Total persisted ticks: {self.ticks_persisted}")
-            return self.status()
+        if self._scheduler_thread and self._scheduler_thread.is_alive():
+            self._scheduler_thread.join(timeout=2.0)
+        if self._writer_thread and self._writer_thread.is_alive():
+            self._writer_thread.join(timeout=3.0)
+
+        log_audit_event("TICK_RECORDER_STOPPED", f"Total persisted ticks: {self.ticks_persisted}")
+        return self.status()
+
 
     def _on_connect(self, ws, response) -> None:
         with self._lock:
@@ -438,6 +523,9 @@ class LiveTickCollectionEngine:
 
     def _on_ticks(self, ws, ticks: list[dict[str, Any]]) -> None:
         received_at = datetime.now(IST)
+        received_at = datetime.now(IST)
+        if not self.is_recording or not self._is_within_window(received_at):
+            return
         for tick in ticks:
             token = int(tick.get("instrument_token", 0))
             meta = self._subscriptions.get(token)
@@ -459,12 +547,12 @@ class LiveTickCollectionEngine:
                 self.last_error = f"Tick parse error: {exc}"
 
     def _on_error(self, ws, code, reason) -> None:
-        if not self.is_recording:
+        if not self.is_recording or not self.is_streaming:
             return
         self.last_error = f"WebSocket error {code}: {reason}"
 
     def _on_close(self, ws, code, reason) -> None:
-        if self.is_recording:
+        if self.is_recording and self.is_streaming:
             self.last_error = f"WebSocket closed ({code}): {reason}"
 
     def _flush_worker(self) -> None:
@@ -497,6 +585,10 @@ class LiveTickCollectionEngine:
             "ticks_persisted": self.ticks_persisted,
             "queue_depth": self._queue.qsize(),
             "last_error": self.last_error,
+            "is_streaming": self.is_streaming,
+            "within_window": self._is_within_window(),
+            "start_time": self.start_time_str,
+            "stop_time": self.stop_time_str,
         }
 
 
