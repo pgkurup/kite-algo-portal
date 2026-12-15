@@ -143,7 +143,16 @@ class MarketDataStorage:
                 ON market_ticks (trading_symbol, exchange_timestamp DESC);
                 """
             )
+            # <-- ADD THIS BLOCK HERE -->
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_market_ticks_role_token_exch_ts
+                ON market_ticks (instrument_role, instrument_token, exchange_timestamp ASC);
+                """
+            )
+            # <-- END NEW BLOCK -->
             conn.commit()
+
 
         # Reclaim disk space after dropping legacy columns (requires autocommit)
         if has_legacy_cols:
