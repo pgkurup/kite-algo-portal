@@ -55,6 +55,7 @@ from greeks_engine import (
 from auto_hedger import auto_hedger
 from recovery_engine import recovery_engine
 from backtester import backtest_engine, BacktestRequest
+from local_tick_backtester import local_tick_backtester
 from scheduler_engine import scheduler_engine
 from alert_service import alert_service
 from risk_engine import check_daily_loss_guardrail
@@ -524,16 +525,34 @@ def api_dashboard():
         "audit_events": events,
     }
 # --- Historical Strategy Backtester (Phase 4B) ---
+class ExtendedBacktestRequest(BacktestRequest):
+    data_source: str = "kite_historical"  # "kite_historical" | "local_ticks"
+    start_time: str | None = None
+    end_time: str | None = None
+
+
+@app.get("/api/backtest/recorded-symbols")
+def api_backtest_recorded_symbols():
+    try:
+        return {"symbols": local_tick_backtester.list_recorded_symbols()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to query recorded ticks: {str(e)}")
+
 
 @app.post("/api/backtest/run")
-def api_run_backtest(payload: BacktestRequest):
+def api_run_backtest(payload: ExtendedBacktestRequest):
     try:
+        if payload.data_source == "local_ticks":
+            return local_tick_backtester.run_backtest(
+                payload,
+                start_time=payload.start_time,
+                end_time=payload.end_time,
+            )
         return backtest_engine.run_backtest(payload)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Backtest execution failed: {str(e)}")
-
 
 @app.get("/api/backtest/history")
 def api_backtest_history(limit: int = 20):
@@ -921,4 +940,7 @@ def export_ticks_csv(
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+# --- Historical Strategy Backtester (Phase 4B) ---
+
+
 
