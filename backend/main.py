@@ -55,11 +55,13 @@ from greeks_engine import (
 from auto_hedger import auto_hedger
 from recovery_engine import recovery_engine
 from backtester import backtest_engine, BacktestRequest
+from local_tick_backtester import local_tick_backtester
 from scheduler_engine import scheduler_engine
 from alert_service import alert_service
-from risk_engine import check_daily_loss_guardrail
-
-
+from risk_engine import check_daily_loss_guardrail, _ensure_ist_daily_rollover
+from fastapi import Response
+from pydantic import BaseModel
+from tick_collector import market_data_storage, tick_collector
 
 def _boot_live_services():
     """Starts KiteTicker and syncs instruments/reconciler when a valid session exists."""
@@ -88,15 +90,17 @@ def _boot_live_services():
 async def periodic_risk_watchdog_loop(interval_seconds: int = 2):
     while True:
         try:
+            await asyncio.to_thread(_ensure_ist_daily_rollover, "PAPER")
+            await asyncio.to_thread(_ensure_ist_daily_rollover, "LIVE")
             await asyncio.to_thread(check_daily_loss_guardrail, True)
         except Exception as exc:
             log_audit_event("RISK_WATCHDOG_ERROR", f"Risk watchdog error: {exc}", severity="ERROR")
         await asyncio.sleep(interval_seconds)
 
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    market_data_storage.init_schema()
     market_data.set_event_loop(asyncio.get_running_loop())
     strategy_engine.initialize()
     recovery_engine.run_recovery(trigger_type="BOOT", halt_on_drift=True)
@@ -522,16 +526,34 @@ def api_dashboard():
         "audit_events": events,
     }
 # --- Historical Strategy Backtester (Phase 4B) ---
+class ExtendedBacktestRequest(BacktestRequest):
+    data_source: str = "kite_historical"  # "kite_historical" | "local_ticks"
+    start_time: str | None = None
+    end_time: str | None = None
+
+
+@app.get("/api/backtest/recorded-symbols")
+def api_backtest_recorded_symbols():
+    try:
+        return {"symbols": local_tick_backtester.list_recorded_symbols()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to query recorded ticks: {str(e)}")
+
 
 @app.post("/api/backtest/run")
-def api_run_backtest(payload: BacktestRequest):
+def api_run_backtest(payload: ExtendedBacktestRequest):
     try:
+        if payload.data_source == "local_ticks":
+            return local_tick_backtester.run_backtest(
+                payload,
+                start_time=payload.start_time,
+                end_time=payload.end_time,
+            )
         return backtest_engine.run_backtest(payload)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Backtest execution failed: {str(e)}")
-
 
 @app.get("/api/backtest/history")
 def api_backtest_history(limit: int = 20):
@@ -676,9 +698,38 @@ def api_search_instruments(q: str, exchange: str | None = None, limit: int = 25)
 
 @app.get("/api/instruments/option-chain")
 def api_option_chain(underlying: str = "NIFTY", expiry: str | None = None):
-    expiries = get_option_expiries(underlying)
-    chain = get_option_chain(underlying, expiry=expiry)
-    return {"underlying": underlying.upper(), "expiries": expiries, "chain": chain}
+    u = underlying.upper()
+    expiries = get_option_expiries(u)
+    chain = get_option_chain(u, expiry=expiry)
+
+    spot_ltp = None
+    spot_symbol = "NIFTY BANK" if u == "BANKNIFTY" else "NIFTY 50"
+    spot_inst = lookup_instrument("NSE", spot_symbol)
+    if spot_inst:
+        tok = int(spot_inst["instrument_token"])
+        cached = market_data.get_tick(tok)
+        if cached and cached.get("ltp"):
+            spot_ltp = float(cached["ltp"])
+        else:
+            try:
+                kite = get_kite_client()
+                q = kite.quote([f"NSE:{spot_symbol}"]).get(f"NSE:{spot_symbol}", {})
+                if q.get("last_price"):
+                    spot_ltp = float(q["last_price"])
+            except Exception:
+                pass
+
+    step = 100 if u == "BANKNIFTY" else 50
+    atm_strike = round(spot_ltp / step) * step if spot_ltp else None
+
+    return {
+        "underlying": u,
+        "spot": spot_ltp,
+        "atm_strike": atm_strike,
+        "expiries": expiries,
+        "chain": chain,
+    }
+
 
 
 @app.get("/api/signals")
@@ -805,3 +856,92 @@ def api_send_test_alert(req: TestAlertRequest):
 @app.get("/api/ops/alerts/logs")
 def api_get_alert_logs(limit: int = 30):
     return {"logs": alert_service.list_logs(limit=limit)}
+# --- Live Market Tick Recorder Endpoints ---
+
+class TickContractItem(BaseModel):
+    instrument_token: int
+    trading_symbol: str
+    instrument_role: str
+
+
+class TickContractsRequest(BaseModel):
+    ce_token: int | None = None
+    ce_symbol: str | None = None
+    pe_token: int | None = None
+    pe_symbol: str | None = None
+    contracts: list[TickContractItem] | None = None
+
+
+@app.get("/api/ticks/status")
+def get_tick_recorder_status():
+    return tick_collector.status()
+
+
+@app.post("/api/ticks/contracts")
+def set_tick_contracts(req: TickContractsRequest):
+    subs = tick_collector.configure_contracts(
+        ce_token=req.ce_token,
+        ce_symbol=req.ce_symbol,
+        pe_token=req.pe_token,
+        pe_symbol=req.pe_symbol,
+        contracts=[c.model_dump() for c in req.contracts] if req.contracts else None,
+    )
+    return {"subscriptions": subs}
+
+class TickScheduleRequest(BaseModel):
+    start_time: str | None = None
+    stop_time: str | None = None
+
+
+@app.post("/api/ticks/schedule")
+def set_tick_schedule(req: TickScheduleRequest):
+    try:
+        return tick_collector.configure_schedule(
+            start_time=req.start_time,
+            stop_time=req.stop_time,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/ticks/start")
+def start_tick_recording(req: TickScheduleRequest | None = None):
+    try:
+        if req and (req.start_time or req.stop_time):
+            tick_collector.configure_schedule(
+                start_time=req.start_time,
+                stop_time=req.stop_time,
+            )
+        return tick_collector.start_recording()
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+
+@app.post("/api/ticks/stop")
+def stop_tick_recording():
+    return tick_collector.stop_recording()
+
+
+@app.get("/api/ticks/export")
+def export_ticks_csv(
+    date_from: str,
+    date_to: str,
+    selection: str = "COMBINED",
+    trading_symbol: str | None = None,
+):
+    filename, csv_text = market_data_storage.export_csv(
+        date_from=date_from,
+        date_to=date_to,
+        selection=selection,
+        trading_symbol=trading_symbol,
+    )
+    return Response(
+        content=csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+# --- Historical Strategy Backtester (Phase 4B) ---
+
+
+

@@ -1,4 +1,6 @@
 import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pydantic import BaseModel
 from database import db_session, log_audit_event, utc_now
 from auth_service import get_kite_client
@@ -91,9 +93,59 @@ def update_risk_limits(patch: dict, mode: str | None = None) -> dict:
     return current
 
 
-def compute_daily_pnl(mode: str) -> dict:
-    """Computes realized + live unrealized P&L across all positions for the given mode."""
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _today_ist_str() -> str:
+    return datetime.now(IST).strftime("%Y-%m-%d")
+
+
+def _ensure_ist_daily_rollover(mode: str) -> None:
+    """Resets cumulative realized_pnl in positions once per calendar day at 00:00 IST."""
     clean_mode = mode.strip().upper()
+    today_ist = _today_ist_str()
+    state_key = f"pnl_ist_date_{clean_mode}"
+
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT value FROM system_state WHERE key = ?",
+            (state_key,),
+        ).fetchone()
+
+        if row and row["value"] == today_ist:
+            return
+
+        # New IST day: clear previous day's realized_pnl so daily loss limit starts fresh at ₹0
+        conn.execute(
+            """
+            UPDATE positions
+            SET realized_pnl = 0.0, updated_at = ?
+            WHERE mode = ? AND realized_pnl != 0.0
+            """,
+            (utc_now(), clean_mode),
+        )
+        conn.execute(
+            """
+            INSERT INTO system_state (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            (state_key, today_ist, utc_now()),
+        )
+
+    if row:
+        log_audit_event(
+            "DAILY_PNL_IST_RESET",
+            f"[{clean_mode}] Daily realized P&L reset for new IST date {today_ist} (previous: {row['value']}).",
+        )
+
+
+def compute_daily_pnl(mode: str) -> dict:
+    """Computes realized + live unrealized P&L for the current IST day."""
+    clean_mode = mode.strip().upper()
+    _ensure_ist_daily_rollover(clean_mode)
     with db_session() as conn:
         rows = conn.execute(
             "SELECT * FROM positions WHERE mode = ?",

@@ -94,6 +94,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
   // --- Phase 4B: Backtester State ---
   const [strategies, setStrategies] = useState([]);
   const [btForm, setBtForm] = useState({
+    data_source: 'kite_historical',
     strategy_id: 'EQUITY_TICK_BREAKOUT',
     exchange: 'NSE',
     tradingsymbol: 'INFY',
@@ -104,6 +105,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
   const [runningBt, setRunningBt] = useState(false);
   const [activeRun, setActiveRun] = useState(null);
   const [btHistory, setBtHistory] = useState([]);
+  const [recordedSymbols, setRecordedSymbols] = useState([])
 
   // --- Phase 4A: Crash Recovery State ---
   const [recoveryStatus, setRecoveryStatus] = useState(null);
@@ -115,7 +117,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [stratRes, histRes, recStatRes, recLogRes, ordRes, riskRes] =
+      const [stratRes, histRes, recStatRes, recLogRes, ordRes, riskRes, tickSymRes] =
         await Promise.all([
           fetch(`${apiBase}/strategies`),
           fetch(`${apiBase}/backtest/history?limit=15`),
@@ -123,7 +125,14 @@ export default function BacktestRecoveryTab({ apiBase }) {
           fetch(`${apiBase}/recovery/logs?limit=15`),
           fetch(`${apiBase}/orders?mode=PAPER&limit=250`),
           fetch(`${apiBase}/risk/status?mode=PAPER`),
+          fetch(`${apiBase}/backtest/recorded-symbols`),
         ]);
+
+      if (tickSymRes.ok) {
+        const tData = await tickSymRes.json();
+        setRecordedSymbols(tData.symbols || []);
+      }
+
 
       if (stratRes.ok) {
         const sData = await stratRes.json();
@@ -195,6 +204,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          data_source: btForm.data_source,
           strategy_id: btForm.strategy_id,
           exchange: btForm.exchange.trim().toUpperCase(),
           tradingsymbol: btForm.tradingsymbol.trim().toUpperCase(),
@@ -364,7 +374,6 @@ export default function BacktestRecoveryTab({ apiBase }) {
                 </p>
               </div>
             </div>
-
             <form className="scanner-controls" onSubmit={handleRunBacktest}>
               <div className="control-item">
                 <label>Strategy</label>
@@ -397,7 +406,33 @@ export default function BacktestRecoveryTab({ apiBase }) {
                   )}
                 </select>
               </div>
-
+              <div className="control-item">
+                <label>Data Source</label>
+                <select
+                  className="oms-select"
+                  style={{ padding: '0.52rem 0.7rem' }}
+                  value={btForm.data_source}
+                  onChange={(e) => {
+                    const src = e.target.value;
+                    setBtForm((prev) => ({
+                      ...prev,
+                      data_source: src,
+                      interval: src === 'local_ticks' ? '1second' : '5minute',
+                      ...(src === 'local_ticks'
+                        ? {
+                            strategy_id: 'NIFTY_1M_MOMENTUM_OPT',
+                            exchange: 'NSE',
+                            tradingsymbol: 'NIFTY 50',
+                            days: 1,
+                          }
+                        : {}),
+                    }));
+                  }}
+                >
+                  <option value="kite_historical">Kite Historical (REST)</option>
+                  <option value="local_ticks">Local Recorded Ticks (TimescaleDB)</option>
+                </select>
+              </div>
               <div className="control-item">
                 <label>Exchange</label>
                 <select
@@ -428,23 +463,25 @@ export default function BacktestRecoveryTab({ apiBase }) {
                   placeholder="INFY"
                 />
               </div>
-              <div className="control-item">
-                <label>Candle Interval</label>
-                <select
-                  className="oms-select"
-                  style={{ padding: '0.52rem 0.7rem' }}
-                  value={btForm.interval}
-                  onChange={(e) =>
-                    setBtForm({ ...btForm, interval: e.target.value })
-                  }
-                >
-                  <option value="minute">1 Minute</option>
-                  <option value="3minute">3 Minute</option>
-                  <option value="5minute">5 Minute</option>
-                  <option value="15minute">15 Minute</option>
-                  <option value="day">Day</option>
-                </select>
-              </div>
+              {btForm.data_source !== 'local_ticks' && (
+                <div className="control-item">
+                  <label>Candle Interval</label>
+                  <select
+                    className="oms-select"
+                    style={{ padding: '0.52rem 0.7rem' }}
+                    value={btForm.interval}
+                    onChange={(e) =>
+                      setBtForm({ ...btForm, interval: e.target.value })
+                    }
+                  >
+                    <option value="minute">1 Minute</option>
+                    <option value="3minute">3 Minute</option>
+                    <option value="5minute">5 Minute</option>
+                    <option value="15minute">15 Minute</option>
+                    <option value="day">Day</option>
+                  </select>
+                </div>
+              )}
 
               <div className="control-item">
                 <label>Lookback (Days)</label>
@@ -476,7 +513,38 @@ export default function BacktestRecoveryTab({ apiBase }) {
                 {runningBt ? 'Running Replay...' : 'Run Backtest'}
               </button>
             </form>
-
+            {btForm.data_source === 'local_ticks' && (
+              <div
+                className="kpi-sub"
+                style={{
+                  marginTop: '-0.5rem',
+                  marginBottom: '1rem',
+                  padding: '0.55rem 0.75rem',
+                  background: 'var(--bg-surface-hover)',
+                  borderRadius: '6px',
+                }}
+              >
+                {recordedSymbols.length === 0 ? (
+                  <span>No local ticks recorded in TimescaleDB yet. Record a session first.</span>
+                ) : (
+                  (() => {
+                    const spotRec = recordedSymbols.find(
+                      (s) => s.trading_symbol === btForm.tradingsymbol.toUpperCase()
+                    ) || recordedSymbols[0];
+                    const optCount = recordedSymbols.filter(
+                      (s) => s.instrument_role === 'CE' || s.instrument_role === 'PE'
+                    ).length;
+                    return (
+                      <span>
+                        <strong>Recorded Window ({spotRec.trading_symbol}):</strong>{' '}
+                        {formatIst(spotRec.min_timestamp)} → {formatIst(spotRec.max_timestamp)}{' '}
+                        ({spotRec.tick_count.toLocaleString('en-IN')} spot ticks, {optCount} CE/PE contracts captured)
+                      </span>
+                    );
+                  })()
+                )}
+              </div>
+            )}
             {/* KPI Summary Cards */}
             {metrics && (
               <>
@@ -660,6 +728,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
                       <th>Run ID</th>
                       <th>Strategy</th>
                       <th>Symbol</th>
+                      <th>Source</th>
                       <th>Interval</th>
                       <th className="num">Net P&amp;L</th>
                       <th className="num">Win Rate</th>
@@ -686,6 +755,15 @@ export default function BacktestRecoveryTab({ apiBase }) {
                           <td>{r.strategy_id}</td>
                           <td>
                             {r.exchange}:{r.tradingsymbol}
+                          </td>
+                          <td>
+                            <span
+                              className={`status-pill ${
+                                r.data_source === 'local_ticks' ? 'st-complete' : 'st-open'
+                              }`}
+                            >
+                              {r.data_source === 'local_ticks' ? 'LOCAL TICKS' : 'KITE'}
+                            </span>
                           </td>
                           <td>
                             {r.interval} ({r.days}d)

@@ -427,7 +427,9 @@ def list_orders(mode: str | None = None, limit: int = 50) -> list[dict]:
 
 
 def list_positions(mode: str | None = None, include_closed: bool = True) -> list[dict]:
+    from risk_engine import _ensure_ist_daily_rollover
     active_mode = (mode or get_trading_mode()).upper()
+    _ensure_ist_daily_rollover(active_mode)
     with db_session() as conn:
         rows = conn.execute(
             """

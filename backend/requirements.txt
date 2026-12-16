@@ -4,3 +4,4 @@ kiteconnect
 pydantic
 requests
 pyotp
+psycopg[binary,pool]
