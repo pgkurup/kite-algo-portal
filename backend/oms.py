@@ -281,18 +281,22 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
     # LIVE execution via Kite Connect
     try:
         kite = get_kite_client()
-        broker_order_id = kite.place_order(
-            variety=kite.VARIETY_REGULAR,
-            exchange=exchange,
-            tradingsymbol=symbol,
-            transaction_type=tx_type,
-            quantity=req.quantity,
-            product=product,
-            order_type=order_type,
-            price=req.price if order_type in ("LIMIT", "SL") else None,
-            trigger_price=req.trigger_price if order_type in ("SL", "SL-M") else None,
-            tag=req.strategy_id[:20],
-        )
+        order_kwargs = {
+            "variety": kite.VARIETY_REGULAR,
+            "exchange": exchange,
+            "tradingsymbol": symbol,
+            "transaction_type": tx_type,
+            "quantity": req.quantity,
+            "product": product,
+            "order_type": order_type,
+            "price": req.price if order_type in ("LIMIT", "SL") else None,
+            "trigger_price": req.trigger_price if order_type in ("SL", "SL-M") else None,
+            "tag": req.strategy_id[:20],
+        }
+        if order_type in ("MARKET", "SL-M"):
+            order_kwargs["market_protection"] = -1
+
+        broker_order_id = kite.place_order(**order_kwargs)
         with db_session() as conn:
             conn.execute(
                 """
