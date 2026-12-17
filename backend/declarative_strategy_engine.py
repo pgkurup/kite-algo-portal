@@ -121,10 +121,10 @@ class RiskSpec(BaseModel):
 
 
 class ScheduleSpec(BaseModel):
-    entry_start: str = "09:20:00"
-    entry_end: str = "14:45:00"
+    entry_start: str = "09:16:00"
+    entry_end: str = "15:00:00"
     force_exit: str = "15:15:00"
-    max_entries_per_day: int = Field(default=1, ge=1, le=20)
+    max_entries_per_day: int = Field(default=1, ge=1, le=50)
     cooldown_seconds: int = Field(default=60, ge=0)
 
 
