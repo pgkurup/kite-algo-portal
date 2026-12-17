@@ -497,7 +497,9 @@ class DeclarativeStrategy(BaseStrategy):
             "allocated_capital": definition.risk.allocated_capital,
             "combined_target": definition.risk.combined_target,
             "combined_sl": definition.risk.combined_sl,
+            "max_hold_candles": definition.risk.max_hold_candles,
             "max_entries_per_day": definition.schedule.max_entries_per_day,
+            "cooldown_seconds": definition.schedule.cooldown_seconds,
         }
         super().__init__()
         self._rt_lock = threading.RLock()
@@ -1152,11 +1154,13 @@ class DeclarativeStrategyService:
                 ON CONFLICT(strategy_id) DO UPDATE SET
                     name = excluded.name,
                     description = excluded.description,
+                    params_json = excluded.params_json,
                     updated_at = excluded.updated_at
                 """,
                 (defn.strategy_id, strat.name, strat.description, json.dumps(strat.params), utc_now()),
             )
         return strat
+
 
     def validate_definition(self, payload: dict[str, Any]) -> dict[str, Any]:
         defn = DeclarativeStrategyDefinition.model_validate(payload)

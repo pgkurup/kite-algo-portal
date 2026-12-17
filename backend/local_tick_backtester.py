@@ -117,15 +117,16 @@ class LocalTickBacktestEngine:
             defn = DeclarativeStrategyDefinition.model_validate_json(row["definition_json"])
             strat = DeclarativeStrategy(defn)
 
-        try:
-            with db_session() as conn:
-                row = conn.execute(
-                    "SELECT params_json FROM strategies WHERE strategy_id = ?", (sid,)
-                ).fetchone()
-                if row and row["params_json"]:
-                    strat.params.update(json.loads(row["params_json"]))
-        except Exception:
-            pass
+        if not isinstance(strat, DeclarativeStrategy):
+            try:
+                with db_session() as conn:
+                    row = conn.execute(
+                        "SELECT params_json FROM strategies WHERE strategy_id = ?", (sid,)
+                    ).fetchone()
+                    if row and row["params_json"]:
+                        strat.params.update(json.loads(row["params_json"]))
+            except Exception:
+                pass
 
         strat.params.update(override_params or {})
         if isinstance(strat, DeclarativeStrategy):
@@ -137,8 +138,12 @@ class LocalTickBacktestEngine:
                 strat.definition.risk.combined_target = float(strat.params["combined_target"])
             if "combined_sl" in strat.params:
                 strat.definition.risk.combined_sl = float(strat.params["combined_sl"])
+            if "max_hold_candles" in strat.params:
+                strat.definition.risk.max_hold_candles = int(strat.params["max_hold_candles"])
             if "max_entries_per_day" in strat.params:
                 strat.definition.schedule.max_entries_per_day = int(strat.params["max_entries_per_day"])
+            if "cooldown_seconds" in strat.params:
+                strat.definition.schedule.cooldown_seconds = int(strat.params["cooldown_seconds"])
 
         strat.status = "RUNNING"
         return strat
