@@ -544,6 +544,23 @@ class DeclarativeStrategy(BaseStrategy):
             self._restore_open_legs_from_db()
             self._warmup_from_timescaledb(self._spot_token)
 
+    def on_stop(self) -> None:
+        with self._rt_lock:
+            active_mode = self.mode or get_trading_mode()
+            with db_session() as conn:
+                conn.execute(
+                    """
+                    UPDATE declarative_strategy_legs
+                    SET status = 'CLOSED', closed_at = ?
+                    WHERE strategy_id = ? AND mode = ? AND status = 'OPEN'
+                    """,
+                    (utc_now(), self.strategy_id, active_mode),
+                )
+            self._open_legs.clear()
+            self._peak_pnl = 0.0
+            self._candles_held = 0
+
+
     def _restore_open_legs_from_db(self) -> None:
         active_mode = self.mode or get_trading_mode()
         with db_session() as conn:
