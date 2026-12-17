@@ -64,6 +64,16 @@ from fastapi import Response
 from pydantic import BaseModel
 from tick_collector import market_data_storage, tick_collector
 
+from oms import (
+    OrderRequest,
+    get_trading_mode,
+    set_trading_mode,
+    place_order,
+    list_orders,
+    list_positions,
+    get_daily_pnl_history,
+)
+
 def _boot_live_services():
     """Starts KiteTicker and syncs instruments/reconciler when a valid session exists."""
     session = load_session()
@@ -991,5 +1001,9 @@ def export_ticks_csv(
     )
 # --- Historical Strategy Backtester (Phase 4B) ---
 
+
+@app.get("/api/pnl/history")
+def api_pnl_history(mode: str | None = None, days: int = 30):
+    return {"history": get_daily_pnl_history(mode=mode, days=days)}
 
 

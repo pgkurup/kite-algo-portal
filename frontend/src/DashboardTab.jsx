@@ -16,6 +16,32 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
   const [reconcileResult, setReconcileResult] = useState(null);
   const [reconciling, setReconciling] = useState(false);
   const [showClosedPositions, setShowClosedPositions] = useState(false);
+  const [positionsView, setPositionsView] = useState('LIVE'); // 'LIVE' | 'HISTORY'
+  const [pnlHistory, setPnlHistory] = useState([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+
+  const fetchPnlHistory = useCallback(async () => {
+    setLoadingHistory(true);
+    try {
+      const modeParam = dashboard?.trading_mode ? `?mode=${dashboard.trading_mode}` : '';
+      const res = await fetch(`${apiBase}/pnl/history${modeParam}`);
+      if (res.ok) {
+        const data = await res.json();
+        setPnlHistory(data.history || []);
+      }
+    } catch {
+      // Ignore history fetch error
+    } finally {
+      setLoadingHistory(false);
+    }
+  }, [apiBase, dashboard?.trading_mode]);
+
+  useEffect(() => {
+    if (positionsView === 'HISTORY') {
+      fetchPnlHistory();
+    }
+  }, [positionsView, fetchPnlHistory]);
+
   // Quick Order Ticket state
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
@@ -151,7 +177,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
     }
   };
 
-
   const handleModeToggle = async (targetMode) => {
     if (!dashboard || dashboard.trading_mode === targetMode) return;
     if (targetMode === 'LIVE') {
@@ -173,7 +198,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
       alert(err.message);
     }
   };
-
   const handleReconcile = async () => {
     setReconciling(true);
     try {
@@ -189,7 +213,7 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
     }
   };
 
-    const [importing, setImporting] = useState(false);
+  const [importing, setImporting] = useState(false);
 
   const handleImportPositions = async () => {
     setImporting(true);
@@ -272,7 +296,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
   const positions = dashboard?.positions || [];
   const orders = dashboard?.orders || [];
   const auditEvents = dashboard?.audit_events || [];
-
   const indexTokens = [
     { token: '256265', label: 'NIFTY 50' },
     { token: '260105', label: 'NIFTY BANK' },
@@ -522,7 +545,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
               );
             })()}
 
-
             <div className="oms-form-row">
               <div className="form-group">
                 <label>Side</label>
@@ -572,7 +594,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
                 />
               </div>
             </div>
-
             {orderType === 'LIMIT' && (
               <div className="form-group">
                 <label>Limit Price (₹)</label>
@@ -612,93 +633,96 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
 
         <section className="panel">
           <div className="panel-header">
-            <h3>Positions ({dashboard.trading_mode})</h3>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <h3 style={{ margin: 0 }}>
+                {positionsView === 'LIVE'
+                  ? `Positions (${dashboard.trading_mode})`
+                  : `Daily P&L History (${dashboard.trading_mode})`}
+              </h3>
+              <div className="mode-switch" style={{ marginLeft: '0.5rem' }}>
+                <button
+                  type="button"
+                  className={positionsView === 'LIVE' ? 'active-paper' : ''}
+                  onClick={() => setPositionsView('LIVE')}
+                >
+                  Today
+                </button>
+                <button
+                  type="button"
+                  className={positionsView === 'HISTORY' ? 'active-paper' : ''}
+                  onClick={() => setPositionsView('HISTORY')}
+                >
+                  History
+                </button>
+              </div>
+            </div>
+
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '0.35rem',
-                  fontSize: '0.8rem',
-                  color: 'var(--text-secondary)',
-                  cursor: 'pointer',
-                }}
+              {positionsView === 'LIVE' && (
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                    fontSize: '0.8rem',
+                    color: 'var(--text-secondary)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={showClosedPositions}
+                    onChange={(e) => setShowClosedPositions(e.target.checked)}
+                  />
+                  Show closed (0 qty)
+                </label>
+              )}
+              <button
+                type="button"
+                className="btn-logout"
+                onClick={positionsView === 'LIVE' ? fetchDashboard : fetchPnlHistory}
               >
-                <input
-                  type="checkbox"
-                  checked={showClosedPositions}
-                  onChange={(e) => setShowClosedPositions(e.target.checked)}
-                />
-                Show closed (0 qty)
-              </label>
-              <button type="button" className="btn-logout" onClick={fetchDashboard}>
                 Refresh
               </button>
             </div>
           </div>
-          {(() => {
-            const visiblePositions = showClosedPositions
-              ? positions
-              : positions.filter((p) => Number(p.net_qty) !== 0);
 
-            if (visiblePositions.length === 0) {
-              return (
-                <p className="subtitle">
-                  No open {dashboard.trading_mode} positions.
-                </p>
-              );
-            }
-
-            return (
+          {positionsView === 'HISTORY' ? (
+            loadingHistory ? (
+              <p className="subtitle">Loading historical daily P&amp;L...</p>
+            ) : pnlHistory.length === 0 ? (
+              <p className="subtitle">
+                No completed {dashboard.trading_mode} trade history found.
+              </p>
+            ) : (
               <div className="table-wrapper">
                 <table className="signals-table">
                   <thead>
                     <tr>
-                      <th>Symbol</th>
-                      <th>Prod</th>
-                      <th className="num">Qty</th>
-                      <th className="num">Avg</th>
-                      <th className="num">LTP</th>
-                      <th className="num">Total P&amp;L</th>
+                      <th>Date (IST)</th>
+                      <th className="num">Trades</th>
+                      <th className="num">W / L</th>
+                      <th>Contracts</th>
+                      <th className="num">Realized P&amp;L</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {visiblePositions.map((pos) => {
-                      const liveTick = ticks[String(pos.instrument_token)];
-                      const ltp = liveTick ? Number(liveTick.ltp) : Number(pos.ltp);
-                      const unrealized =
-                        pos.net_qty !== 0
-                          ? (ltp - Number(pos.avg_price)) * Number(pos.net_qty)
-                          : 0;
-                      const totalPnl = Number(pos.realized_pnl) + unrealized;
-
+                    {pnlHistory.map((day) => {
+                      const pnl = Number(day.realized_pnl || 0);
                       return (
-                        <tr key={pos.id}>
-                          <td className="ticker-cell">
-                            {pos.tradingsymbol}{' '}
-                            <span className="sub-tag">{pos.exchange}</span>
+                        <tr key={day.date_ist}>
+                          <td className="ticker-cell">{day.date_ist}</td>
+                          <td className="num">{day.trades_count}</td>
+                          <td className="num">
+                            <span className="pos-text">{day.winning_exits}</span> /{' '}
+                            <span className="neg-text">{day.losing_exits}</span>
                           </td>
-                          <td>{pos.product}</td>
-                          <td
-                            className={`num ${
-                              pos.net_qty > 0
-                                ? 'pos-text'
-                                : pos.net_qty < 0
-                                ? 'neg-text'
-                                : ''
-                            }`}
-                          >
-                            {pos.net_qty}
+                          <td style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                            {(day.symbols || []).join(', ')}
                           </td>
-                          <td className="num">₹{Number(pos.avg_price).toFixed(2)}</td>
-                          <td className="num">₹{ltp.toFixed(2)}</td>
-                          <td
-                            className={`num ${
-                              totalPnl >= 0 ? 'pos-text' : 'neg-text'
-                            }`}
-                          >
+                          <td className={`num ${pnl >= 0 ? 'pos-text' : 'neg-text'}`}>
                             <strong>
-                              {totalPnl >= 0 ? '+' : ''}₹{totalPnl.toFixed(2)}
+                              {pnl >= 0 ? '+' : ''}₹{pnl.toFixed(2)}
                             </strong>
                           </td>
                         </tr>
@@ -707,8 +731,82 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
                   </tbody>
                 </table>
               </div>
-            );
-          })()}
+            )
+          ) : (
+            (() => {
+              const visiblePositions = showClosedPositions
+                ? positions
+                : positions.filter((p) => Number(p.net_qty) !== 0);
+
+              if (visiblePositions.length === 0) {
+                return (
+                  <p className="subtitle">
+                    No open {dashboard.trading_mode} positions.
+                  </p>
+                );
+              }
+
+              return (
+                <div className="table-wrapper">
+                  <table className="signals-table">
+                    <thead>
+                      <tr>
+                        <th>Symbol</th>
+                        <th>Prod</th>
+                        <th className="num">Qty</th>
+                        <th className="num">Avg</th>
+                        <th className="num">LTP</th>
+                        <th className="num">Total P&amp;L</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visiblePositions.map((pos) => {
+                        const liveTick = ticks[String(pos.instrument_token)];
+                        const ltp = liveTick ? Number(liveTick.ltp) : Number(pos.ltp);
+                        const unrealized =
+                          pos.net_qty !== 0
+                            ? (ltp - Number(pos.avg_price)) * Number(pos.net_qty)
+                            : 0;
+                        const totalPnl = Number(pos.realized_pnl) + unrealized;
+
+                        return (
+                          <tr key={pos.id}>
+                            <td className="ticker-cell">
+                              {pos.tradingsymbol}{' '}
+                              <span className="sub-tag">{pos.exchange}</span>
+                            </td>
+                            <td>{pos.product}</td>
+                            <td
+                              className={`num ${
+                                pos.net_qty > 0
+                                  ? 'pos-text'
+                                  : pos.net_qty < 0
+                                  ? 'neg-text'
+                                  : ''
+                              }`}
+                            >
+                              {pos.net_qty}
+                            </td>
+                            <td className="num">₹{Number(pos.avg_price).toFixed(2)}</td>
+                            <td className="num">₹{ltp.toFixed(2)}</td>
+                            <td
+                              className={`num ${
+                                totalPnl >= 0 ? 'pos-text' : 'neg-text'
+                              }`}
+                            >
+                              <strong>
+                                {totalPnl >= 0 ? '+' : ''}₹{totalPnl.toFixed(2)}
+                              </strong>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()
+          )}
         </section>
       </div>
 
@@ -723,7 +821,7 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
               No orders placed in {dashboard.trading_mode} mode.
             </p>
           ) : (
-            <div className="table-wrapper orders-scroll" >
+            <div className="table-wrapper orders-scroll">
               <table className="signals-table">
                 <thead>
                   <tr>

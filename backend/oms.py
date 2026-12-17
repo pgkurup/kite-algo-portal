@@ -9,10 +9,6 @@ from risk_engine import validate_order_risk
 from risk_engine import validate_order_risk
 from alert_service import alert_service
 
-
-
-
-
 class OrderRequest(BaseModel):
     client_order_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     strategy_id: str = "MANUAL"
@@ -426,10 +422,31 @@ def list_orders(mode: str | None = None, limit: int = 50) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _is_today_ist(ts_str: str | None, today_ist) -> bool:
+    if not ts_str:
+        return False
+    try:
+        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=ZoneInfo("UTC"))
+        return dt.astimezone(IST).date() == today_ist
+    except ValueError:
+        return False
+
+
 def list_positions(mode: str | None = None, include_closed: bool = True) -> list[dict]:
     from risk_engine import _ensure_ist_daily_rollover
+
     active_mode = (mode or get_trading_mode()).upper()
     _ensure_ist_daily_rollover(active_mode)
+    today_ist = datetime.now(IST).date()
+
     with db_session() as conn:
         rows = conn.execute(
             """
@@ -457,8 +474,12 @@ def list_positions(mode: str | None = None, include_closed: bool = True) -> list
     for r in rows:
         item = dict(r)
         net_qty = int(item["net_qty"] or 0)
-        if not include_closed and net_qty == 0:
-            continue
+
+        # Hide closed positions unless include_closed=True AND updated today in IST
+        if net_qty == 0:
+            if not include_closed or not _is_today_ist(item.get("updated_at"), today_ist):
+                continue
+
         tick = market_data.get_tick(int(item["instrument_token"]))
         ltp = tick["ltp"] if tick else float(item["avg_price"] or 0.0)
         avg_price = float(item["avg_price"] or 0.0)
@@ -471,4 +492,110 @@ def list_positions(mode: str | None = None, include_closed: bool = True) -> list
         item["total_pnl"] = round(float(item["realized_pnl"] or 0.0) + unrealized, 2)
         enriched.append(item)
     return enriched
+
+from collections import defaultdict
+
+
+def get_daily_pnl_history(mode: str | None = None, days: int = 30) -> list[dict]:
+    """
+    Reconstructs daily realized P&L grouped by IST trading date from COMPLETE orders.
+    Uses FIFO/average-cost matching per (exchange, tradingsymbol, product) across time.
+    """
+    active_mode = (mode or get_trading_mode()).upper()
+
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                exchange,
+                tradingsymbol,
+                product,
+                transaction_type,
+                filled_qty,
+                average_price,
+                updated_at
+            FROM orders
+            WHERE mode = ? AND status = 'COMPLETE' AND filled_qty > 0
+            ORDER BY updated_at ASC, rowid ASC
+            """,
+            (active_mode,),
+        ).fetchall()
+
+
+    # Track running position state per contract to compute realized P&L on exits
+    pos_state: dict[tuple[str, str, str], dict] = defaultdict(
+        lambda: {"qty": 0, "avg": 0.0}
+    )
+    daily_stats: dict[str, dict] = defaultdict(
+        lambda: {
+            "date_ist": "",
+            "realized_pnl": 0.0,
+            "trades_count": 0,
+            "winning_exits": 0,
+            "losing_exits": 0,
+            "symbols": set(),
+        }
+    )
+
+    for r in rows:
+        ts_str = r["updated_at"]
+        if not ts_str:
+            continue
+        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=ZoneInfo("UTC"))
+        day_key = dt.astimezone(IST).strftime("%Y-%m-%d")
+
+        key = (r["exchange"], r["tradingsymbol"], r["product"])
+        qty = int(r["filled_qty"])
+        price = float(r["average_price"])
+        signed_qty = qty if r["transaction_type"] == "BUY" else -qty
+
+        state = pos_state[key]
+        old_qty = state["qty"]
+        old_avg = state["avg"]
+        new_qty = old_qty + signed_qty
+
+        day_entry = daily_stats[day_key]
+        day_entry["date_ist"] = day_key
+        day_entry["trades_count"] += 1
+        day_entry["symbols"].add(r["tradingsymbol"])
+
+        if old_qty == 0 or (old_qty > 0 and signed_qty > 0) or (old_qty < 0 and signed_qty < 0):
+            total_cost = abs(old_qty) * old_avg + abs(signed_qty) * price
+            state["avg"] = total_cost / abs(new_qty) if new_qty != 0 else 0.0
+        else:
+            closed_qty = min(abs(old_qty), abs(signed_qty))
+            pnl_per_unit = (price - old_avg) if old_qty > 0 else (old_avg - price)
+            trade_pnl = closed_qty * pnl_per_unit
+            day_entry["realized_pnl"] += trade_pnl
+
+            if trade_pnl > 0:
+                day_entry["winning_exits"] += 1
+            elif trade_pnl < 0:
+                day_entry["losing_exits"] += 1
+
+            if new_qty == 0:
+                state["avg"] = 0.0
+            elif (old_qty > 0 and new_qty < 0) or (old_qty < 0 and new_qty > 0):
+                state["avg"] = price
+
+        state["qty"] = new_qty
+
+    # Sort newest IST date first and limit to requested days
+    sorted_days = sorted(daily_stats.values(), key=lambda x: x["date_ist"], reverse=True)[:days]
+    result = []
+    for d in sorted_days:
+        result.append(
+            {
+                "date_ist": d["date_ist"],
+                "mode": active_mode,
+                "realized_pnl": round(d["realized_pnl"], 2),
+                "trades_count": d["trades_count"],
+                "winning_exits": d["winning_exits"],
+                "losing_exits": d["losing_exits"],
+                "symbols": sorted(d["symbols"]),
+            }
+        )
+    return result
 

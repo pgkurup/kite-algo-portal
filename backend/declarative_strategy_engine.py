@@ -91,8 +91,6 @@ class StrikeSpec(BaseModel):
     fixed_strike: float | None = None
     target_premium: float | None = None
     target_delta: float | None = None
-
-
 class LegSpec(BaseModel):
     leg_id: str = Field(min_length=1, max_length=32)
     action: Literal["BUY", "SELL"]
@@ -118,6 +116,7 @@ class RiskSpec(BaseModel):
     combined_sl: float = Field(default=0.0, ge=0)
     leg_target: float = Field(default=0.0, ge=0)
     leg_sl: float = Field(default=0.0, ge=0)
+    max_hold_candles: int = Field(default=0, ge=0)
     trailing_sl: TrailingStopSpec = Field(default_factory=TrailingStopSpec)
 
 
@@ -189,7 +188,6 @@ def xml_to_declarative_json(xml_text: str) -> dict[str, Any]:
             return default
         el = node.find(tag)
         return el.text.strip() if el is not None and el.text else default
-
     op_map = {
         "GREATER_THAN": "GT", "GT": "GT",
         "GREATER_THAN_OR_EQUAL": "GTE", "GTE": "GTE",
@@ -317,6 +315,7 @@ def xml_to_declarative_json(xml_text: str) -> dict[str, Any]:
         "combined_sl": 0.0,
         "leg_target": 0.0,
         "leg_sl": 0.0,
+        "max_hold_candles": 0,
         "trailing_sl": {"enabled": False, "activation": 0.0, "trail": 0.0},
     }
 
@@ -338,6 +337,8 @@ def xml_to_declarative_json(xml_text: str) -> dict[str, Any]:
                 risk_obj["leg_target"] = val
             elif rtype == "INDIVIDUAL_STOPLOSS":
                 risk_obj["leg_sl"] = val
+            elif rtype == "MAX_HOLD_CANDLES":
+                risk_obj["max_hold_candles"] = int(val)
             elif rtype == "TRAILING_STOP":
                 risk_obj["trailing_sl"] = {
                     "enabled": True,
@@ -364,6 +365,8 @@ def xml_to_declarative_json(xml_text: str) -> dict[str, Any]:
             "entry_start": _txt(entry_el, "StartTime", "09:20:00"),
             "entry_end": _txt(entry_el, "EndTime", "14:45:00"),
             "force_exit": _txt(exit_el, "ExitTime", "15:15:00") if exit_el is not None else "15:15:00",
+            "max_entries_per_day": int(_txt(entry_el, "MaxEntriesPerDay", "1")),
+            "cooldown_seconds": int(_txt(entry_el, "CooldownSeconds", "60")),
         },
         "signals": signals,
         "entry_signal": default_entry_sig,
@@ -389,7 +392,6 @@ def _compute_operand_raw(op: OperandSpec, candles_by_tf: dict[str, list[dict]], 
 
     if field in ("OPEN", "HIGH", "LOW", "CLOSE"):
         return float(rows[-1][field.lower()])
-
     closes = [float(r["close"]) for r in rows]
     highs = [float(r["high"]) for r in rows]
     lows = [float(r["low"]) for r in rows]
@@ -483,8 +485,6 @@ def _compute_operand(op: OperandSpec, candles_by_tf: dict[str, list[dict]], defa
     if val is None:
         return None
     return val + float(op.offset or 0.0)
-
-
 class DeclarativeStrategy(BaseStrategy):
     def __init__(self, definition: DeclarativeStrategyDefinition):
         self.definition = definition
@@ -511,6 +511,7 @@ class DeclarativeStrategy(BaseStrategy):
         self._entry_date: str | None = None
         self._last_exit_ts: float = 0.0
         self._last_tick_ts: float = 0.0
+        self._candles_held: int = 0
 
     def _resolve_spot_instrument(self) -> dict | None:
         exch, sym = UNDERLYING_SPOT_MAP.get(
@@ -539,6 +540,7 @@ class DeclarativeStrategy(BaseStrategy):
             self._current_buckets = {}
             self._prev_rule_vals = {}
             self._peak_pnl = 0.0
+            self._candles_held = 0
             self._restore_open_legs_from_db()
             self._warmup_from_timescaledb(self._spot_token)
 
@@ -676,8 +678,18 @@ class DeclarativeStrategy(BaseStrategy):
         if len(buf) > 250:
             self._candles[tf] = buf[-250:]
 
-        has_leg_triggers = any(leg.entry_signal for leg in self.definition.legs)
+        primary_tf = next(iter(self.definition.signals.values())).timeframe if self.definition.signals else "1m"
+        if self._open_legs and tf == primary_tf and self.definition.risk.max_hold_candles > 0:
+            self._candles_held += 1
+            if self._candles_held >= self.definition.risk.max_hold_candles:
+                self._close_all_legs(f"Max Hold Candles ({self._candles_held}x {tf})")
+                return
 
+        candle_time_str = candle["timestamp"][11:19]
+        if candle_time_str < self.definition.schedule.entry_start:
+            return
+
+        has_leg_triggers = any(leg.entry_signal for leg in self.definition.legs)
         for sig_name, sig_spec in self.definition.signals.items():
             if sig_spec.timeframe != tf:
                 continue
@@ -771,7 +783,6 @@ class DeclarativeStrategy(BaseStrategy):
             expiry = future_monthly[0] if future_monthly else expiries[-1]
         else:
             expiry = expiries[0]
-
         chain = get_option_chain(self.definition.underlying, expiry=expiry, exchange=opt_exch)
         candidates = [c for c in chain if c["instrument_type"] == leg.option_type]
         if not candidates:
@@ -869,7 +880,6 @@ class DeclarativeStrategy(BaseStrategy):
 
         if self._entries_today >= self.definition.schedule.max_entries_per_day:
             return
-
         now_ts = dt_ist.timestamp()
         if (now_ts - self._last_exit_ts) < self.definition.schedule.cooldown_seconds:
             return
@@ -960,13 +970,13 @@ class DeclarativeStrategy(BaseStrategy):
 
             self._entries_today += 1
             self._peak_pnl = 0.0
+            self._candles_held = 0
             if not is_backtest:
                 strategy_engine.refresh_subscriptions()
         except Exception:
             if entered_legs:
                 self._close_all_legs("Multi-leg entry rollback")
             raise
-
     def _compute_pnl_metric(self, total_pnl: float) -> float:
         basis = self.definition.risk.pnl_basis
         if basis == "RUPEE":
@@ -1003,6 +1013,7 @@ class DeclarativeStrategy(BaseStrategy):
                     self._close_single_leg(leg_id, f"Leg Target ({leg_id})")
                 elif risk.leg_sl > 0 and leg_metric <= -risk.leg_sl:
                     self._close_single_leg(leg_id, f"Leg Stop Loss ({leg_id})")
+
         if not self._open_legs:
             return
 
@@ -1069,7 +1080,6 @@ class DeclarativeStrategyService:
                     f"Failed to load declarative strategy {r['strategy_id']}: {exc}",
                     severity="ERROR",
                 )
-
     def _register_or_replace(self, defn: DeclarativeStrategyDefinition) -> DeclarativeStrategy:
         strat = DeclarativeStrategy(defn)
         strategy_engine.register(strat)
@@ -1086,7 +1096,6 @@ class DeclarativeStrategyService:
                 (defn.strategy_id, strat.name, strat.description, json.dumps(strat.params), utc_now()),
             )
         return strat
-
 
     def validate_definition(self, payload: dict[str, Any]) -> dict[str, Any]:
         defn = DeclarativeStrategyDefinition.model_validate(payload)

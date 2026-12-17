@@ -51,6 +51,7 @@ const DEFAULT_DEFINITION = {
     combined_sl: 15,
     leg_target: 0,
     leg_sl: 0,
+    max_hold_candles: 0,
     trailing_sl: { enabled: false, activation: 15, trail: 5 },
   },
 };
@@ -929,8 +930,22 @@ export default function DeclarativeStrategyBuilder({
                   }
                 />
               </div>
+              <div className="control-item">
+                <label>Max Hold Candles (0 = off)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={def.risk.max_hold_candles ?? 0}
+                  onChange={(e) =>
+                    syncDefAndJson({
+                      ...def,
+                      risk: { ...def.risk, max_hold_candles: Number(e.target.value) },
+                    })
+                  }
+                />
+              </div>
             </div>
-
             <div style={{ display: 'flex', gap: '1rem', alignItems: 'center', marginTop: '0.6rem', flexWrap: 'wrap' }}>
               <label className="flatten-check">
                 <input

@@ -115,14 +115,21 @@ def _ensure_ist_daily_rollover(mode: str) -> None:
         if row and row["value"] == today_ist:
             return
 
-        # New IST day: clear previous day's realized_pnl so daily loss limit starts fresh at ₹0
+        # Snapshot previous day's realized P&L before resetting
+        prev_pnl_row = conn.execute(
+            "SELECT COALESCE(SUM(realized_pnl), 0.0) AS total FROM positions WHERE mode = ?",
+            (clean_mode,),
+        ).fetchone()
+        prev_realized = float(prev_pnl_row["total"] or 0.0)
+
+        # Do NOT overwrite updated_at so old closed positions keep their historical timestamp
         conn.execute(
             """
             UPDATE positions
-            SET realized_pnl = 0.0, updated_at = ?
+            SET realized_pnl = 0.0
             WHERE mode = ? AND realized_pnl != 0.0
             """,
-            (utc_now(), clean_mode),
+            (clean_mode,),
         )
         conn.execute(
             """
@@ -138,8 +145,11 @@ def _ensure_ist_daily_rollover(mode: str) -> None:
     if row:
         log_audit_event(
             "DAILY_PNL_IST_RESET",
-            f"[{clean_mode}] Daily realized P&L reset for new IST date {today_ist} (previous: {row['value']}).",
+            f"[{clean_mode}] Daily realized P&L reset for new IST date {today_ist} "
+            f"(previous day {row['value']} realized P&L: ₹{prev_realized:,.2f}).",
         )
+
+
 
 
 def compute_daily_pnl(mode: str) -> dict:
