@@ -699,11 +699,11 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
                 <table className="signals-table">
                   <thead>
                     <tr>
-                      <th>Date (IST)</th>
+                      <th style={{ whiteSpace: 'nowrap' }}>Date (IST)</th>
                       <th className="num">Trades</th>
-                      <th className="num">W / L</th>
+                      <th className="num" style={{ whiteSpace: 'nowrap' }}>W / L</th>
                       <th>Contracts</th>
-                      <th className="num">Realized P&amp;L</th>
+                      <th className="num" style={{ whiteSpace: 'nowrap' }}>Realized P&amp;L</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -711,16 +711,21 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
                       const pnl = Number(day.realized_pnl || 0);
                       return (
                         <tr key={day.date_ist}>
-                          <td className="ticker-cell">{day.date_ist}</td>
+                          <td className="ticker-cell" style={{ whiteSpace: 'nowrap' }}>
+                            {day.date_ist}
+                          </td>
                           <td className="num">{day.trades_count}</td>
-                          <td className="num">
+                          <td className="num" style={{ whiteSpace: 'nowrap' }}>
                             <span className="pos-text">{day.winning_exits}</span> /{' '}
                             <span className="neg-text">{day.losing_exits}</span>
                           </td>
                           <td style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
                             {(day.symbols || []).join(', ')}
                           </td>
-                          <td className={`num ${pnl >= 0 ? 'pos-text' : 'neg-text'}`}>
+                          <td
+                            className={`num ${pnl >= 0 ? 'pos-text' : 'neg-text'}`}
+                            style={{ whiteSpace: 'nowrap' }}
+                          >
                             <strong>
                               {pnl >= 0 ? '+' : ''}₹{pnl.toFixed(2)}
                             </strong>
