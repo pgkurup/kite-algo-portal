@@ -5,6 +5,21 @@ const generateUUID = () =>
     ? crypto.randomUUID()
     : `ord-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
+const getIstStartOfDayMs = (daysAgo = 0) => {
+  const istNow = new Date(
+    new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })
+  );
+  istNow.setHours(0, 0, 0, 0);
+  return istNow.getTime() - daysAgo * 24 * 60 * 60 * 1000;
+};
+
+const toIstTimestampMs = (isoStr) => {
+  if (!isoStr) return 0;
+  return new Date(
+    new Date(isoStr).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })
+  ).getTime();
+};
+
 export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) {
   const wsUrl = apiBase.replace(/^http/, 'ws').replace(/\/api\/?$/, '') + '/ws/ticks';
 
@@ -17,6 +32,7 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
   const [reconciling, setReconciling] = useState(false);
   const [showClosedPositions, setShowClosedPositions] = useState(false);
   const [positionsView, setPositionsView] = useState('LIVE'); // 'LIVE' | 'HISTORY'
+  const [ordersRange, setOrdersRange] = useState('7D'); // 'TODAY' | '7D'
   const [pnlHistory, setPnlHistory] = useState([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
 
@@ -82,7 +98,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
     let isMounted = true;
     let reconnectTimer = null;
     let pingTimer = null;
-
     const connectWs = () => {
       if (!isMounted) return;
       const ws = new WebSocket(wsUrl);
@@ -198,6 +213,7 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
       alert(err.message);
     }
   };
+
   const handleReconcile = async () => {
     setReconciling(true);
     try {
@@ -279,7 +295,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
   if (loading && !dashboard) {
     return <div className="panel">Loading OMS & Live Market Dashboard...</div>;
   }
-
   if (error && !dashboard) {
     return (
       <div className="panel">
@@ -294,7 +309,11 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
   const isLive = dashboard?.trading_mode === 'LIVE';
   const margins = dashboard?.margins || {};
   const positions = dashboard?.positions || [];
-  const orders = dashboard?.orders || [];
+  const rawOrders = dashboard?.orders || [];
+  const ordersCutoffMs = getIstStartOfDayMs(ordersRange === 'TODAY' ? 0 : 6);
+  const orders = rawOrders.filter(
+    (ord) => ord.created_at && toIstTimestampMs(ord.created_at) >= ordersCutoffMs
+  );
   const auditEvents = dashboard?.audit_events || [];
   const indexTokens = [
     { token: '256265', label: 'NIFTY 50' },
@@ -474,7 +493,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
           </div>
         </div>
       </div>
-
       {/* Main Workspace: Quick Order Ticket + Positions */}
       <div className="oms-workspace">
         <section className="panel">
@@ -570,7 +588,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
                 </select>
               </div>
             </div>
-
             <div className="oms-form-row">
               <div className="form-group">
                 <label>Order Type</label>
@@ -773,7 +790,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
                             ? (ltp - Number(pos.avg_price)) * Number(pos.net_qty)
                             : 0;
                         const totalPnl = Number(pos.realized_pnl) + unrealized;
-
                         return (
                           <tr key={pos.id}>
                             <td className="ticker-cell">
@@ -818,19 +834,43 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
       {/* Bottom Grid: Recent Orders & Audit Log */}
       <div className="oms-workspace">
         <section className="panel">
-          <h3 style={{ marginBottom: '0.9rem' }}>
-            Recent Orders ({dashboard.trading_mode})
-          </h3>
+          <div className="panel-header" style={{ marginBottom: '0.9rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <h3 style={{ margin: 0 }}>
+                Recent Orders ({dashboard.trading_mode}) [{orders.length}]
+              </h3>
+              <div className="mode-switch" style={{ marginLeft: '0.5rem' }}>
+                <button
+                  type="button"
+                  className={ordersRange === 'TODAY' ? 'active-paper' : ''}
+                  onClick={() => setOrdersRange('TODAY')}
+                >
+                  Today
+                </button>
+                <button
+                  type="button"
+                  className={ordersRange === '7D' ? 'active-paper' : ''}
+                  onClick={() => setOrdersRange('7D')}
+                >
+                  7 Days
+                </button>
+              </div>
+            </div>
+          </div>
           {orders.length === 0 ? (
             <p className="subtitle">
-              No orders placed in {dashboard.trading_mode} mode.
+              No orders placed in {dashboard.trading_mode} mode{' '}
+              {ordersRange === 'TODAY' ? 'today' : 'in the last 7 days'}.
             </p>
           ) : (
-            <div className="table-wrapper orders-scroll">
+            <div
+              className="table-wrapper orders-scroll"
+              style={{ maxHeight: '420px', overflowY: 'auto' }}
+            >
               <table className="signals-table">
                 <thead>
                   <tr>
-                    <th>Time</th>
+                    <th>{ordersRange === 'TODAY' ? 'Time (IST)' : 'Date & Time (IST)'}</th>
                     <th>Symbol</th>
                     <th>Side</th>
                     <th className="num">Qty</th>
@@ -841,13 +881,29 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
                 <tbody>
                   {orders.map((ord) => (
                     <tr key={ord.client_order_id}>
-                      <td style={{ color: 'var(--text-secondary)', fontSize: '0.8rem', whiteSpace: 'nowrap' }}>
+                      <td
+                        style={{
+                          color: 'var(--text-secondary)',
+                          fontSize: '0.8rem',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
                         {ord.created_at
-                          ? new Date(ord.created_at).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                              second: '2-digit',
-                            })
+                          ? ordersRange === 'TODAY'
+                            ? new Date(ord.created_at).toLocaleTimeString('en-IN', {
+                                timeZone: 'Asia/Kolkata',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                second: '2-digit',
+                              })
+                            : new Date(ord.created_at).toLocaleString('en-IN', {
+                                timeZone: 'Asia/Kolkata',
+                                day: '2-digit',
+                                month: 'short',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                second: '2-digit',
+                              })
                           : '—'}
                       </td>
                       <td className="ticker-cell">{ord.tradingsymbol}</td>

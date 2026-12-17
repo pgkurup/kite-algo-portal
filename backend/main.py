@@ -426,7 +426,7 @@ def api_place_order(payload: OrderRequest):
 
 
 @app.get("/api/orders")
-def api_list_orders(mode: str | None = None, limit: int = 50):
+def api_list_orders(mode: str | None = None, limit: int = 1000):
     return {"orders": list_orders(mode=mode, limit=limit)}
 
 
@@ -534,7 +534,7 @@ def api_dashboard():
             "net": equity_margin.get("net", 0.0),
         },
         "positions": list_positions(mode=mode),
-        "orders": list_orders(mode=mode, limit=25),
+        "orders": list_orders(mode=mode, limit=1000),
         "audit_events": events,
     }
 # --- Historical Strategy Backtester (Phase 4B) ---
