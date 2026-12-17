@@ -158,9 +158,22 @@ def compute_daily_pnl(mode: str) -> dict:
     _ensure_ist_daily_rollover(clean_mode)
     with db_session() as conn:
         rows = conn.execute(
-            "SELECT * FROM positions WHERE mode = ?",
+            """
+            SELECT
+                exchange,
+                tradingsymbol,
+                product,
+                MAX(instrument_token) AS instrument_token,
+                SUM(net_qty) AS net_qty,
+                MAX(CASE WHEN net_qty != 0 THEN avg_price ELSE 0 END) AS avg_price,
+                SUM(realized_pnl) AS realized_pnl
+            FROM positions
+            WHERE mode = ?
+            GROUP BY exchange, tradingsymbol, product
+            """,
             (clean_mode,),
         ).fetchall()
+
 
     realized_total = 0.0
     unrealized_total = 0.0
