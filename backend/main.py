@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from declarative_strategy_engine import declarative_strategy_service, xml_to_declarative_json
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from kiteconnect import KiteConnect
@@ -103,6 +104,7 @@ async def lifespan(app: FastAPI):
     market_data_storage.init_schema()
     market_data.set_event_loop(asyncio.get_running_loop())
     strategy_engine.initialize()
+    declarative_strategy_service.load_all_into_engine()
     recovery_engine.run_recovery(trigger_type="BOOT", halt_on_drift=True)
     log_audit_event("SYSTEM_STARTUP", "FastAPI server started and SQLite initialized.")
 
@@ -610,6 +612,52 @@ def api_update_strategy_params(strategy_id: str, payload: StrategyParamsRequest)
         return strategy_engine.update_params(strategy_id, payload.params)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+class XmlConvertRequest(BaseModel):
+    xml: str
+
+
+class DeclarativeSaveRequest(BaseModel):
+    definition: dict
+    source_xml: str | None = None
+
+
+@app.post("/api/declarative-strategies/convert-xml")
+async def convert_declarative_xml(req: XmlConvertRequest):
+    try:
+        return {"definition": xml_to_declarative_json(req.xml)}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/declarative-strategies/validate")
+async def validate_declarative_strategy(req: DeclarativeSaveRequest):
+    try:
+        return declarative_strategy_service.validate_definition(req.definition)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/declarative-strategies")
+async def list_declarative_strategies():
+    return {"strategies": declarative_strategy_service.list_definitions()}
+
+
+@app.post("/api/declarative-strategies")
+async def save_declarative_strategy(req: DeclarativeSaveRequest):
+    try:
+        return declarative_strategy_service.save_definition(req.definition, source_xml=req.source_xml)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/declarative-strategies/{strategy_id}")
+async def delete_declarative_strategy(strategy_id: str):
+    try:
+        return declarative_strategy_service.delete_definition(strategy_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
 # --- Option Greeks & AutoHedger Endpoints (Phase 3A) ---
 
 class HedgerConfigUpdate(BaseModel):

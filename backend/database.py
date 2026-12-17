@@ -115,6 +115,7 @@ def init_db():
                 metadata_json TEXT,
                 created_at TEXT NOT NULL
             );
+
             CREATE TABLE IF NOT EXISTS strategies (
                 strategy_id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -124,6 +125,41 @@ def init_db():
                 last_error TEXT,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS declarative_strategies (
+                strategy_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                definition_json TEXT NOT NULL,
+                source_xml TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS declarative_strategy_legs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                strategy_id TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                trade_date TEXT NOT NULL,
+                leg_id TEXT NOT NULL,
+                exchange TEXT NOT NULL,
+                tradingsymbol TEXT NOT NULL,
+                instrument_token INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                quantity INTEGER NOT NULL,
+                product TEXT NOT NULL,
+                entry_order_id TEXT,
+                entry_price REAL NOT NULL DEFAULT 0.0,
+                exit_order_id TEXT,
+                exit_price REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'PENDING_ENTRY',
+                opened_at TEXT NOT NULL,
+                closed_at TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_decl_legs_active
+                ON declarative_strategy_legs (strategy_id, mode, status);
+
             CREATE TABLE IF NOT EXISTS hedger_config (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 enabled INTEGER NOT NULL DEFAULT 0,
@@ -153,6 +189,7 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'EXECUTED',
                 created_at TEXT NOT NULL
             );
+
             CREATE TABLE IF NOT EXISTS recovery_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 trigger_type TEXT NOT NULL,
@@ -166,6 +203,7 @@ def init_db():
                 details_json TEXT,
                 created_at TEXT NOT NULL
             );
+
             CREATE TABLE IF NOT EXISTS backtest_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 run_id TEXT UNIQUE NOT NULL,
@@ -190,6 +228,7 @@ def init_db():
                 trades_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
             CREATE TABLE IF NOT EXISTS ops_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_name TEXT NOT NULL,
@@ -199,6 +238,7 @@ def init_db():
                 details_json TEXT,
                 created_at TEXT NOT NULL
             );
+
             CREATE TABLE IF NOT EXISTS alert_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_type TEXT NOT NULL,
@@ -217,6 +257,7 @@ def init_db():
 def log_audit_event(
     event_type: str, message: str, severity: str = "INFO", metadata_json: str | None = None
 ):
+
     with db_session() as conn:
         conn.execute(
             """

@@ -3,14 +3,27 @@ import math
 import random
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
+
 from pydantic import BaseModel
 
 from auth_service import get_kite_client
 from database import db_session, log_audit_event, utc_now
+from declarative_strategy_engine import (
+    OPT_EXCHANGE_MAP,
+    TIMEFRAME_SECONDS,
+    UNDERLYING_SPOT_MAP,
+    DeclarativeStrategy,
+    DeclarativeStrategyDefinition,
+    LegSpec,
+)
+from greeks_engine import black76_price_and_greeks
 from instrument_master import lookup_instrument
 from strategy_engine import EquityTickBreakout, NiftyCandleMomentumOptions
+
+IST = ZoneInfo("Asia/Kolkata")
 
 
 class BacktestRequest(BaseModel):
@@ -85,7 +98,6 @@ class SimulatedBrokerLedger:
         except Exception:
             pass
         return round(max(25.0, spot * 0.004), 2)
-
     def execute_order(
         self,
         *,
@@ -210,7 +222,15 @@ class BacktestEngine:
         elif sid == "NIFTY_1M_MOMENTUM_OPT":
             strat = NiftyCandleMomentumOptions()
         else:
-            raise ValueError(f"Unsupported strategy_id for backtest: {strategy_id}")
+            with db_session() as conn:
+                row = conn.execute(
+                    "SELECT definition_json FROM declarative_strategies WHERE strategy_id = ?",
+                    (sid,),
+                ).fetchone()
+            if not row or not row["definition_json"]:
+                raise ValueError(f"Unsupported strategy_id for backtest: {strategy_id}")
+            defn = DeclarativeStrategyDefinition.model_validate_json(row["definition_json"])
+            strat = DeclarativeStrategy(defn)
 
         # Inherit saved parameters from SQLite strategies table first
         try:
@@ -224,9 +244,20 @@ class BacktestEngine:
             pass
 
         strat.params.update(override_params or {})
+        if isinstance(strat, DeclarativeStrategy):
+            if "pnl_basis" in strat.params:
+                strat.definition.risk.pnl_basis = strat.params["pnl_basis"]
+            if "allocated_capital" in strat.params:
+                strat.definition.risk.allocated_capital = float(strat.params["allocated_capital"])
+            if "combined_target" in strat.params:
+                strat.definition.risk.combined_target = float(strat.params["combined_target"])
+            if "combined_sl" in strat.params:
+                strat.definition.risk.combined_sl = float(strat.params["combined_sl"])
+            if "max_entries_per_day" in strat.params:
+                strat.definition.schedule.max_entries_per_day = int(strat.params["max_entries_per_day"])
+
         strat.status = "RUNNING"
         return strat
-
 
     def _generate_synthetic_candles(
         self, base_price: float, interval: str, days: int
@@ -241,8 +272,7 @@ class BacktestEngine:
 
         rng = random.Random(42)
         px = float(base_price or 25950.0)
-        ist = timezone(timedelta(hours=5, minutes=30))
-        today_ist = datetime.now(ist).replace(hour=9, minute=15, second=0, microsecond=0)
+        today_ist = datetime.now(IST).replace(hour=9, minute=15, second=0, microsecond=0)
 
         candles = []
         num_days = max(1, min(int(days), 10))
@@ -253,7 +283,7 @@ class BacktestEngine:
             bars_in_session = 375 // step_minutes if step_minutes < 1440 else 1
             for i in range(bars_in_session):
                 bar_dt = day_start + timedelta(minutes=i * step_minutes)
-                if bar_dt > datetime.now(ist):
+                if bar_dt > datetime.now(IST):
                     break
                 ts = bar_dt.isoformat()
                 noise = rng.gauss(0, px * 0.00035)
@@ -273,7 +303,6 @@ class BacktestEngine:
                 )
                 px = close_px
         return candles
-
     def _fetch_kite_candles(
         self, token: int, from_dt: datetime, to_dt: datetime, interval: str
     ) -> list[dict[str, Any]]:
@@ -301,6 +330,7 @@ class BacktestEngine:
             }
             for c in raw
         ]
+
     def _load_candles(
         self,
         exchange: str,
@@ -397,20 +427,28 @@ class BacktestEngine:
             "max_drawdown_pct": round(max_dd_pct, 2),
             "sharpe_ratio": sharpe,
         }
-
     def run_backtest(self, req: BacktestRequest) -> dict[str, Any]:
         with self._lock:
+            sid = req.strategy_id.strip().upper()
             exchange = req.exchange.strip().upper()
             symbol = req.tradingsymbol.strip().upper()
-            if req.strategy_id.upper() == "NIFTY_1M_MOMENTUM_OPT" and symbol not in ("NIFTY 50", "NIFTY"):
-                symbol = "NIFTY 50"
-                exchange = "NSE"
 
             override_params = dict(req.params or {})
-            if req.strategy_id.upper() == "EQUITY_TICK_BREAKOUT" and "symbols" not in override_params:
+            if sid == "EQUITY_TICK_BREAKOUT" and "symbols" not in override_params:
                 override_params["symbols"] = [symbol]
 
-            strat = self._build_strategy_clone(req.strategy_id, override_params)
+            strat = self._build_strategy_clone(sid, override_params)
+            is_declarative = isinstance(strat, DeclarativeStrategy)
+
+            if sid == "NIFTY_1M_MOMENTUM_OPT" and symbol not in ("NIFTY 50", "NIFTY"):
+                symbol = "NIFTY 50"
+                exchange = "NSE"
+            elif is_declarative:
+                u = strat.definition.underlying
+                spot_exch, spot_sym = UNDERLYING_SPOT_MAP.get(u, ("NSE", "NIFTY 50"))
+                exchange = spot_exch
+                symbol = spot_sym
+
             token, candles, data_source = self._load_candles(
                 exchange=exchange,
                 tradingsymbol=symbol,
@@ -425,13 +463,162 @@ class BacktestEngine:
                 brokerage_per_order=req.brokerage_per_order,
             )
 
-            strat.on_start()
-            if isinstance(strat, EquityTickBreakout):
-                strat._token_to_symbol = {token: symbol}
-            elif isinstance(strat, NiftyCandleMomentumOptions):
-                strat._nifty_token = token
-
             current_spot = 0.0
+            current_bar_dt = datetime.now(IST)
+            # Maps synthetic option tradingsymbol -> {strike, option_type, expiry_dt, lot_size}
+            synth_contracts: dict[str, dict[str, Any]] = {}
+            sim_iv = 0.16
+
+            def _sim_tte_years(expiry_dt: datetime) -> float:
+                secs = (expiry_dt - current_bar_dt).total_seconds()
+                if secs <= 60:
+                    return 1e-6
+                return secs / (365.0 * 24.0 * 3600.0)
+
+            def _price_synth_option(sym: str, spot: float) -> float:
+                meta = synth_contracts.get(sym)
+                if not meta or spot <= 0:
+                    return ledger._estimate_option_premium(sym, spot)
+                tte = _sim_tte_years(meta["expiry_dt"])
+                g = black76_price_and_greeks(spot, meta["strike"], tte, sim_iv, meta["option_type"])
+                return round(max(0.5, float(g["price"])), 2)
+
+            def _sim_submit_signal(
+                *,
+                exchange: str,
+                tradingsymbol: str,
+                transaction_type: str,
+                quantity: int,
+                order_type: str = "MARKET",
+                product: str = "MIS",
+                price: float = 0.0,
+                reason: str = "",
+            ) -> dict:
+                px = float(price or 0.0)
+                if px <= 0 and tradingsymbol in synth_contracts:
+                    px = _price_synth_option(tradingsymbol, current_spot)
+                res = ledger.execute_order(
+                    exchange=exchange,
+                    tradingsymbol=tradingsymbol,
+                    transaction_type=transaction_type,
+                    quantity=quantity,
+                    price=px,
+                    spot_reference=current_spot,
+                    reason=reason,
+                )
+                strat.signals_emitted += 1
+                return res
+
+            strat.submit_signal = _sim_submit_signal
+
+            if is_declarative:
+                strat._spot_token = token
+                strat._is_backtest = True
+                strat._candles = {tf: [] for tf in TIMEFRAME_SECONDS}
+                strat._current_buckets = {}
+                strat._prev_rule_vals = {}
+                strat._open_legs = {}
+                strat._peak_pnl = 0.0
+                strat._entries_today = 0
+                strat._entry_date = None
+                strat._last_exit_ts = 0.0
+
+                underlying = strat.definition.underlying
+                opt_exch = OPT_EXCHANGE_MAP.get(underlying, "NFO")
+                strike_step = 100.0 if underlying in ("BANKNIFTY", "SENSEX") else 50.0
+                default_lot = {
+                    "NIFTY": 65,
+                    "BANKNIFTY": 30,
+                    "FINNIFTY": 65,
+                    "MIDCPNIFTY": 120,
+                    "SENSEX": 20,
+                    "BANKEX": 30,
+                }.get(underlying, 65)
+
+                def _sim_resolve_leg_contract(leg: LegSpec, spot: float) -> dict:
+                    days_to_exp = {"WEEKLY": 3, "NEXT_WEEKLY": 10, "MONTHLY": 21}.get(leg.expiry, 3)
+                    exp_dt = datetime.combine(
+                        (current_bar_dt + timedelta(days=days_to_exp)).date(),
+                        time(15, 30),
+                        tzinfo=IST,
+                    )
+                    tte = _sim_tte_years(exp_dt)
+                    atm = round(spot / strike_step) * strike_step
+                    grid = [atm + (i * strike_step) for i in range(-25, 26) if atm + (i * strike_step) > 0]
+
+                    mode = leg.strike.mode
+                    if mode == "FIXED" and leg.strike.fixed_strike is not None:
+                        chosen_strike = float(leg.strike.fixed_strike)
+                    elif mode == "ATM":
+                        chosen_strike = atm
+                    elif mode == "OFFSET":
+                        chosen_strike = round((spot + leg.strike.offset) / strike_step) * strike_step
+                    elif mode == "ITM":
+                        shift = strike_step * leg.strike.steps
+                        chosen_strike = round((spot - shift if leg.option_type == "CE" else spot + shift) / strike_step) * strike_step
+                    elif mode == "OTM":
+                        shift = strike_step * leg.strike.steps
+                        chosen_strike = round((spot + shift if leg.option_type == "CE" else spot - shift) / strike_step) * strike_step
+                    elif mode == "PREMIUM" and leg.strike.target_premium is not None:
+                        target_px = float(leg.strike.target_premium)
+                        chosen_strike = min(
+                            grid,
+                            key=lambda k: abs(black76_price_and_greeks(spot, k, tte, sim_iv, leg.option_type)["price"] - target_px),
+                        )
+                    elif mode == "DELTA" and leg.strike.target_delta is not None:
+                        target_d = abs(float(leg.strike.target_delta))
+                        chosen_strike = min(
+                            grid,
+                            key=lambda k: abs(abs(black76_price_and_greeks(spot, k, tte, sim_iv, leg.option_type)["delta"]) - target_d),
+                        )
+                    else:
+                        chosen_strike = atm
+
+                    exp_tag = exp_dt.strftime("%y%b").upper()
+                    sym = f"{underlying}{exp_tag}{int(chosen_strike)}{leg.option_type}"
+                    tok = 800000 + (abs(hash(sym)) % 190000)
+                    synth_contracts[sym] = {
+                        "strike": float(chosen_strike),
+                        "option_type": leg.option_type,
+                        "expiry_dt": exp_dt,
+                        "lot_size": default_lot,
+                        "instrument_token": tok,
+                    }
+                    b76_px = _price_synth_option(sym, spot)
+                    ledger.update_mark(sym, b76_px)
+                    return {
+                        "exchange": opt_exch,
+                        "tradingsymbol": sym,
+                        "instrument_token": tok,
+                        "lot_size": default_lot,
+                    }
+
+                def _sim_close_single_leg(leg_id: str, reason: str) -> None:
+                    leg = strat._open_legs.get(leg_id)
+                    if not leg:
+                        return
+                    exit_tx = "SELL" if leg["action"] == "BUY" else "BUY"
+                    _sim_submit_signal(
+                        exchange=leg["exchange"],
+                        tradingsymbol=leg["tradingsymbol"],
+                        transaction_type=exit_tx,
+                        quantity=int(leg["quantity"]),
+                        product=leg["product"],
+                        reason=reason,
+                    )
+                    del strat._open_legs[leg_id]
+                    if not strat._open_legs:
+                        strat._last_exit_ts = current_bar_dt.timestamp()
+
+                strat._resolve_leg_contract = _sim_resolve_leg_contract
+                strat._close_single_leg = _sim_close_single_leg
+            else:
+                strat.on_start()
+                if isinstance(strat, EquityTickBreakout):
+                    strat._token_to_symbol = {token: symbol}
+                elif isinstance(strat, NiftyCandleMomentumOptions):
+                    strat._nifty_token = token
+
             option_bars_cache: dict[int, dict[str, dict[str, float]]] = {}
             from_dt = datetime.now(timezone.utc) - timedelta(days=max(1, min(int(req.days), 60)))
             to_dt = datetime.now(timezone.utc)
@@ -448,32 +635,6 @@ class BacktestEngine:
                             pass
                     option_bars_cache[opt_token] = by_min
                 return option_bars_cache[opt_token].get(ts_minute)
-
-            def _sim_submit_signal(
-                *,
-                exchange: str,
-                tradingsymbol: str,
-                transaction_type: str,
-                quantity: int,
-                order_type: str = "MARKET",
-                product: str = "MIS",
-                price: float = 0.0,
-                reason: str = "",
-            ) -> dict:
-                res = ledger.execute_order(
-                    exchange=exchange,
-                    tradingsymbol=tradingsymbol,
-                    transaction_type=transaction_type,
-                    quantity=quantity,
-                    price=price,
-                    spot_reference=current_spot,
-                    reason=reason,
-                )
-                strat.signals_emitted += 1
-                return res
-
-
-            strat.submit_signal = _sim_submit_signal
 
             if isinstance(strat, NiftyCandleMomentumOptions):
                 orig_picker = strat._pick_atm_option
@@ -497,6 +658,16 @@ class BacktestEngine:
                 ts = bar["date"]
                 ts_min = ts[:16]
                 ledger.current_timestamp = ts
+                try:
+                    parsed_dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    current_bar_dt = (
+                        parsed_dt.astimezone(IST)
+                        if parsed_dt.tzinfo
+                        else parsed_dt.replace(tzinfo=IST)
+                    )
+                except Exception:
+                    pass
+
                 o_px = float(bar["open"])
                 h_px = float(bar["high"])
                 l_px = float(bar["low"])
@@ -532,6 +703,20 @@ class BacktestEngine:
                                     "timestamp": ts,
                                 }
                             )
+                    elif is_declarative and strat._open_legs:
+                        for leg in list(strat._open_legs.values()):
+                            opt_sym = leg["tradingsymbol"]
+                            opt_tok = int(leg["instrument_token"])
+                            opt_px = _price_synth_option(opt_sym, px)
+                            ledger.update_mark(opt_sym, opt_px)
+                            strat.on_tick(
+                                {
+                                    "instrument_token": opt_tok,
+                                    "ltp": opt_px,
+                                    "volume": vol,
+                                    "timestamp": ts,
+                                }
+                            )
 
                     strat.ticks_processed += 1
                     strat.on_tick(
@@ -542,7 +727,6 @@ class BacktestEngine:
                             "timestamp": ts,
                         }
                     )
-
 
                 strat.on_candle(
                     {
@@ -564,11 +748,17 @@ class BacktestEngine:
                 for pos in list(ledger.positions.values()):
                     nq = pos["net_qty"]
                     if nq != 0:
+                        px = (
+                            _price_synth_option(pos["tradingsymbol"], last_close)
+                            if pos["tradingsymbol"] in synth_contracts
+                            else 0.0
+                        )
                         ledger.execute_order(
                             exchange=pos["exchange"],
                             tradingsymbol=pos["tradingsymbol"],
                             transaction_type="SELL" if nq > 0 else "BUY",
                             quantity=abs(nq),
+                            price=px,
                             spot_reference=last_close,
                             reason="End of Backtest Square-Off",
                         )

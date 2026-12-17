@@ -86,6 +86,14 @@ function EquityCurveChart({ points, initialCapital }) {
   );
 }
 
+const UNDERLYING_SPOT_MAP = {
+  NIFTY: { exchange: 'NSE', tradingsymbol: 'NIFTY 50' },
+  BANKNIFTY: { exchange: 'NSE', tradingsymbol: 'NIFTY BANK' },
+  FINNIFTY: { exchange: 'NSE', tradingsymbol: 'NIFTY FIN SERVICE' },
+  MIDCPNIFTY: { exchange: 'NSE', tradingsymbol: 'NIFTY MID SELECT' },
+  SENSEX: { exchange: 'BSE', tradingsymbol: 'SENSEX' },
+  BANKEX: { exchange: 'BSE', tradingsymbol: 'BANKEX' },
+};
 export default function BacktestRecoveryTab({ apiBase }) {
   // Sub-section navigation: 'backtest' | 'recovery' | 'burnin'
   const [subView, setSubView] = useState('backtest');
@@ -93,6 +101,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
 
   // --- Phase 4B: Backtester State ---
   const [strategies, setStrategies] = useState([]);
+  const [declarativeMap, setDeclarativeMap] = useState({});
   const [btForm, setBtForm] = useState({
     data_source: 'kite_historical',
     strategy_id: 'EQUITY_TICK_BREAKOUT',
@@ -105,7 +114,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
   const [runningBt, setRunningBt] = useState(false);
   const [activeRun, setActiveRun] = useState(null);
   const [btHistory, setBtHistory] = useState([]);
-  const [recordedSymbols, setRecordedSymbols] = useState([])
+  const [recordedSymbols, setRecordedSymbols] = useState([]);
 
   // --- Phase 4A: Crash Recovery State ---
   const [recoveryStatus, setRecoveryStatus] = useState(null);
@@ -117,9 +126,10 @@ export default function BacktestRecoveryTab({ apiBase }) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [stratRes, histRes, recStatRes, recLogRes, ordRes, riskRes, tickSymRes] =
+      const [stratRes, declRes, histRes, recStatRes, recLogRes, ordRes, riskRes, tickSymRes] =
         await Promise.all([
           fetch(`${apiBase}/strategies`),
+          fetch(`${apiBase}/declarative-strategies`),
           fetch(`${apiBase}/backtest/history?limit=15`),
           fetch(`${apiBase}/recovery/status`),
           fetch(`${apiBase}/recovery/logs?limit=15`),
@@ -133,6 +143,14 @@ export default function BacktestRecoveryTab({ apiBase }) {
         setRecordedSymbols(tData.symbols || []);
       }
 
+      if (declRes.ok) {
+        const dData = await declRes.json();
+        const dMap = {};
+        for (const item of dData.strategies || []) {
+          dMap[item.strategy_id] = item;
+        }
+        setDeclarativeMap(dMap);
+      }
 
       if (stratRes.ok) {
         const sData = await stratRes.json();
@@ -175,7 +193,6 @@ export default function BacktestRecoveryTab({ apiBase }) {
             .map((o) => (o.created_at || o.timestamp || '').slice(0, 10))
             .filter(Boolean)
         );
-
         setBurnInStats({
           totalPaperOrders: orders.length,
           completedPaperOrders: completed.length,
@@ -269,10 +286,12 @@ export default function BacktestRecoveryTab({ apiBase }) {
       setReconciling(false);
     }
   };
-
   const metrics = activeRun?.metrics || null;
   const trades = activeRun?.trades || [];
   const equityCurve = activeRun?.equity_curve || [];
+  const selectedDecl = declarativeMap[btForm.strategy_id] || null;
+  const isOptionsStrategy =
+    btForm.strategy_id === 'NIFTY_1M_MOMENTUM_OPT' || Boolean(selectedDecl);
 
   // Burn-in readiness gates
   const burnInChecks = burnInStats
@@ -361,7 +380,6 @@ export default function BacktestRecoveryTab({ apiBase }) {
           </button>
         </div>
       )}
-
       {/* ==================== SUB-VIEW 1: HISTORICAL BACKTESTER ==================== */}
       {subView === 'backtest' && (
         <>
@@ -370,7 +388,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
               <div>
                 <h3>Historical Strategy Backtester</h3>
                 <p className="subtitle" style={{ marginBottom: 0 }}>
-                  Replay your live strategy classes bar-by-bar with realistic slippage &amp; ₹20/order brokerage.
+                  Replay your live &amp; custom strategies bar-by-bar with realistic slippage &amp; ₹20/order brokerage.
                 </p>
               </div>
             </div>
@@ -383,19 +401,39 @@ export default function BacktestRecoveryTab({ apiBase }) {
                   value={btForm.strategy_id}
                   onChange={(e) => {
                     const nextStrat = e.target.value;
-                    setBtForm((prev) => ({
-                      ...prev,
-                      strategy_id: nextStrat,
-                      ...(nextStrat === 'NIFTY_1M_MOMENTUM_OPT'
-                        ? { exchange: 'NSE', tradingsymbol: 'NIFTY 50' }
-                        : {}),
-                    }));
+                    const decl = declarativeMap[nextStrat];
+                    if (decl) {
+                      const spotCfg = UNDERLYING_SPOT_MAP[decl.definition?.underlying] || {
+                        exchange: 'NSE',
+                        tradingsymbol: 'NIFTY 50',
+                      };
+                      setBtForm((prev) => ({
+                        ...prev,
+                        strategy_id: nextStrat,
+                        exchange: spotCfg.exchange,
+                        tradingsymbol: spotCfg.tradingsymbol,
+                        interval: prev.data_source === 'local_ticks' ? '1second' : prev.interval,
+                      }));
+                    } else if (nextStrat === 'NIFTY_1M_MOMENTUM_OPT') {
+                      setBtForm((prev) => ({
+                        ...prev,
+                        strategy_id: nextStrat,
+                        exchange: 'NSE',
+                        tradingsymbol: 'NIFTY 50',
+                      }));
+                    } else {
+                      setBtForm((prev) => ({
+                        ...prev,
+                        strategy_id: nextStrat,
+                      }));
+                    }
                   }}
                 >
                   {strategies.length > 0 ? (
                     strategies.map((s) => (
                       <option key={s.strategy_id} value={s.strategy_id}>
                         {s.strategy_id}
+                        {declarativeMap[s.strategy_id] ? ' [CUSTOM]' : ''}
                       </option>
                     ))
                   ) : (
@@ -418,7 +456,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
                       ...prev,
                       data_source: src,
                       interval: src === 'local_ticks' ? '1second' : '5minute',
-                      ...(src === 'local_ticks'
+                      ...(src === 'local_ticks' && !selectedDecl
                         ? {
                             strategy_id: 'NIFTY_1M_MOMENTUM_OPT',
                             exchange: 'NSE',
@@ -439,7 +477,7 @@ export default function BacktestRecoveryTab({ apiBase }) {
                   className="oms-select"
                   style={{ padding: '0.52rem 0.7rem' }}
                   value={btForm.exchange}
-                  disabled={btForm.strategy_id === 'NIFTY_1M_MOMENTUM_OPT'}
+                  disabled={isOptionsStrategy}
                   onChange={(e) =>
                     setBtForm({ ...btForm, exchange: e.target.value })
                   }
@@ -449,14 +487,13 @@ export default function BacktestRecoveryTab({ apiBase }) {
                   <option value="BSE">BSE</option>
                 </select>
               </div>
-
               <div className="control-item">
                 <label>Trading Symbol</label>
                 <input
                   type="text"
                   value={btForm.tradingsymbol}
-                  disabled={btForm.strategy_id === 'NIFTY_1M_MOMENTUM_OPT'}
-                  required={btForm.strategy_id !== 'NIFTY_1M_MOMENTUM_OPT'}
+                  disabled={isOptionsStrategy}
+                  required={!isOptionsStrategy}
                   onChange={(e) =>
                     setBtForm({ ...btForm, tradingsymbol: e.target.value })
                   }
@@ -528,9 +565,10 @@ export default function BacktestRecoveryTab({ apiBase }) {
                   <span>No local ticks recorded in TimescaleDB yet. Record a session first.</span>
                 ) : (
                   (() => {
-                    const spotRec = recordedSymbols.find(
-                      (s) => s.trading_symbol === btForm.tradingsymbol.toUpperCase()
-                    ) || recordedSymbols[0];
+                    const spotRec =
+                      recordedSymbols.find(
+                        (s) => s.trading_symbol === btForm.tradingsymbol.toUpperCase()
+                      ) || recordedSymbols[0];
                     const optCount = recordedSymbols.filter(
                       (s) => s.instrument_role === 'CE' || s.instrument_role === 'PE'
                     ).length;
@@ -634,10 +672,13 @@ export default function BacktestRecoveryTab({ apiBase }) {
                         const fillPrice = Number(t.fill_price ?? t.price ?? 0);
                         const charges = Number(t.fees ?? t.brokerage ?? t.charges ?? 0);
 
-                        let computedPnl = t.realized_pnl ?? t.pnl ?? null;
-                        let tradeRole = 'Signal Entry';
+                        let computedPnl =
+                          t.is_close && t.net_pnl != null
+                            ? Number(t.net_pnl)
+                            : t.realized_pnl ?? t.pnl ?? null;
+                        let tradeRole = t.is_close ? 'Exit' : 'Signal Entry';
 
-                        if (computedPnl == null && qty > 0) {
+                        if (computedPnl == null && t.is_close == null && qty > 0) {
                           if (side === 'BUY') {
                             if (posQty < 0) {
                               const closedQty = Math.min(qty, Math.abs(posQty));
@@ -845,7 +886,6 @@ export default function BacktestRecoveryTab({ apiBase }) {
                     Last Checked: {formatIst(recoveryStatus.last_checked_at)}
                   </div>
                 </div>
-
                 <div className="info-box">
                   <div className="info-label">Strategies Restored</div>
                   <div className="info-value">
@@ -950,4 +990,3 @@ export default function BacktestRecoveryTab({ apiBase }) {
     </div>
   );
 }
-

@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import DeclarativeStrategyBuilder from './DeclarativeStrategyBuilder';
 
 export default function StrategiesTab({ apiBase }) {
   const [tradingMode, setTradingMode] = useState('PAPER');
@@ -14,10 +15,13 @@ export default function StrategiesTab({ apiBase }) {
     flatten_options_on_kill_switch: false,
   });
 
-
   const [strategies, setStrategies] = useState([]);
   const [editingParams, setEditingParams] = useState({});
   const [paramDrafts, setParamDrafts] = useState({});
+
+  const [declarativeMap, setDeclarativeMap] = useState({});
+  const [builderOpen, setBuilderOpen] = useState(false);
+  const [editingDeclarative, setEditingDeclarative] = useState(null);
 
   const [killReason, setKillReason] = useState('Manual Kill Switch from Strategies UI');
   const [killFlatten, setKillFlatten] = useState(true);
@@ -25,7 +29,7 @@ export default function StrategiesTab({ apiBase }) {
 
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState('');
-  const [feedback, setFeedback] = useState(null); // { type: 'ok' | 'err', text: string }
+  const [feedback, setFeedback] = useState(null);
 
   const showFeedback = (type, text) => {
     setFeedback({ type, text });
@@ -34,10 +38,11 @@ export default function StrategiesTab({ apiBase }) {
   const loadAll = useCallback(
     async (syncForm = false) => {
       try {
-        const [modeRes, riskRes, stratRes] = await Promise.all([
+        const [modeRes, riskRes, stratRes, declRes] = await Promise.all([
           fetch(`${apiBase}/system/mode`),
           fetch(`${apiBase}/risk/status`),
           fetch(`${apiBase}/strategies`),
+          fetch(`${apiBase}/declarative-strategies`),
         ]);
 
         const modeData = await modeRes.json();
@@ -65,6 +70,14 @@ export default function StrategiesTab({ apiBase }) {
         if (stratRes.ok) {
           setStrategies(stratData.strategies || []);
         }
+        if (declRes.ok) {
+          const declData = await declRes.json();
+          const map = {};
+          for (const item of declData.strategies || []) {
+            map[item.strategy_id] = item;
+          }
+          setDeclarativeMap(map);
+        }
       } catch (err) {
         showFeedback('err', `Failed to load strategies/risk state: ${err.message}`);
       } finally {
@@ -79,7 +92,6 @@ export default function StrategiesTab({ apiBase }) {
     const timer = setInterval(() => loadAll(false), 4000);
     return () => clearInterval(timer);
   }, [loadAll]);
-
   const handleSaveLimits = async (e) => {
     e.preventDefault();
     setBusyAction('save_limits');
@@ -101,7 +113,6 @@ export default function StrategiesTab({ apiBase }) {
           .filter(Boolean),
         flatten_options_on_kill_switch: Boolean(limitsForm.flatten_options_on_kill_switch),
       };
-
 
       const res = await fetch(`${apiBase}/risk/limits`, {
         method: 'POST',
@@ -169,7 +180,6 @@ export default function StrategiesTab({ apiBase }) {
       setBusyAction('');
     }
   };
-
   const handleStrategyAction = async (strategyId, action, prevStatus) => {
     setBusyAction(`${strategyId}:${action}`);
     setFeedback(null);
@@ -201,7 +211,6 @@ export default function StrategiesTab({ apiBase }) {
       setBusyAction('');
     }
   };
-
 
   const openParamEditor = (strat) => {
     setEditingParams((prev) => ({ ...prev, [strat.strategy_id]: true }));
@@ -260,10 +269,32 @@ export default function StrategiesTab({ apiBase }) {
     }
   };
 
+  const handleDeleteDeclarative = async (strategyId) => {
+    if (!window.confirm(`Delete custom strategy ${strategyId}?`)) return;
+    setBusyAction(`${strategyId}:delete`);
+    setFeedback(null);
+    try {
+      const res = await fetch(`${apiBase}/declarative-strategies/${strategyId}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to delete strategy');
+      if (editingDeclarative?.strategy_id === strategyId) {
+        setBuilderOpen(false);
+        setEditingDeclarative(null);
+      }
+      showFeedback('ok', `Deleted declarative strategy ${strategyId}.`);
+      await loadAll(false);
+    } catch (err) {
+      showFeedback('err', err.message);
+    } finally {
+      setBusyAction('');
+    }
+  };
   if (loading) {
     return (
       <section className="panel">
-        <p className="subtitle">Loading Risk Engine & Strategy Runner...</p>
+        <p className="subtitle">Loading Risk Engine &amp; Strategy Runner...</p>
       </section>
     );
   }
@@ -276,7 +307,6 @@ export default function StrategiesTab({ apiBase }) {
 
   return (
     <div className="oms-dashboard">
-      {/* Top Status Strip */}
       <div className="oms-topbar">
         <div className="ticker-strip">
           <div className="ticker-pill">
@@ -287,7 +317,7 @@ export default function StrategiesTab({ apiBase }) {
           </div>
 
           <div className="ticker-pill">
-            <span className="ticker-name">DAILY P&L ({tradingMode})</span>
+            <span className="ticker-name">DAILY P&amp;L ({tradingMode})</span>
             <span className={`ticker-ltp ${totalPnl >= 0 ? 'pos-text' : 'neg-text'}`}>
               {totalPnl >= 0 ? '+' : ''}₹{totalPnl.toFixed(2)}
             </span>
@@ -311,7 +341,6 @@ export default function StrategiesTab({ apiBase }) {
         </button>
       </div>
 
-      {/* Feedback Banner */}
       {feedback && (
         <div className={`reconcile-banner ${feedback.type === 'ok' ? 'banner-ok' : 'banner-warn'}`}>
           <span>{feedback.text}</span>
@@ -321,7 +350,6 @@ export default function StrategiesTab({ apiBase }) {
         </div>
       )}
 
-      {/* Kill Switch Active Alert */}
       {killActive && (
         <div className="kill-active-banner">
           <div>
@@ -365,7 +393,6 @@ export default function StrategiesTab({ apiBase }) {
             style={{ width: `${lossPct}%` }}
           />
         </div>
-
         <div className="kill-controls-row">
           <div className="control-item" style={{ flex: 2, minWidth: '220px' }}>
             <label>Halt Reason (logged to Audit Trail)</label>
@@ -535,10 +562,8 @@ export default function StrategiesTab({ apiBase }) {
               {busyAction === 'save_limits' ? 'Saving Limits...' : 'Save Risk Limits'}
             </button>
           </div>
-
         </form>
       </section>
-
       <section className="panel">
         <div className="panel-header">
           <div>
@@ -547,11 +572,44 @@ export default function StrategiesTab({ apiBase }) {
               Strategies route signals through the Pre-Trade Risk Engine into {tradingMode} mode.
             </p>
           </div>
+          <button
+            type="button"
+            className="btn-generate"
+            onClick={() => {
+              setEditingDeclarative(null);
+              setBuilderOpen((prev) => !prev);
+            }}
+          >
+            {builderOpen && !editingDeclarative ? 'Close Builder' : '+ New / Upload Strategy'}
+          </button>
         </div>
+
+        {builderOpen && (
+          <DeclarativeStrategyBuilder
+            apiBase={apiBase}
+            editingRecord={editingDeclarative}
+            onSaved={async (saved) => {
+              setBuilderOpen(false);
+              setEditingDeclarative(null);
+              showFeedback(
+                'ok',
+                `Saved strategy "${saved.name}" (${saved.strategy_id} v${saved.version}).`
+              );
+              await loadAll(false);
+            }}
+            onCancel={() => {
+              setBuilderOpen(false);
+              setEditingDeclarative(null);
+            }}
+          />
+        )}
 
         <div className="strategy-list">
           {strategies.map((strat) => {
             const isEditing = Boolean(editingParams[strat.strategy_id]);
+            const declRecord = declarativeMap[strat.strategy_id];
+            const displayName = declRecord?.name || strat.name || strat.strategy_id;
+            const displayDesc = declRecord?.description || strat.description || '';
             const statusClass =
               strat.status === 'RUNNING'
                 ? 'st-complete'
@@ -565,9 +623,21 @@ export default function StrategiesTab({ apiBase }) {
               <div key={strat.strategy_id} className="strategy-card">
                 <div className="strategy-card-top">
                   <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
-                      <strong>{strat.name || strat.strategy_id}</strong>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '0.6rem',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <strong>{displayName}</strong>
                       <span className={`status-pill ${statusClass}`}>{strat.status}</span>
+                      {declRecord && (
+                        <span className="status-pill st-open">
+                          CUSTOM v{declRecord.version}
+                        </span>
+                      )}
                       {strat.mode && (
                         <span
                           className={`status-pill ${
@@ -579,10 +649,9 @@ export default function StrategiesTab({ apiBase }) {
                       )}
                     </div>
                     <div className="kpi-sub">
-                      ID: {strat.strategy_id} · {strat.description}
+                      ID: {strat.strategy_id} · {displayDesc}
                     </div>
                   </div>
-
                   <div className="strategy-actions">
                     {strat.status !== 'RUNNING' && (
                       <button
@@ -626,18 +695,46 @@ export default function StrategiesTab({ apiBase }) {
                       </button>
                     )}
 
-                    {!isEditing && (
-                      <button
-                        type="button"
-                        className="btn-logout"
-                        onClick={() => openParamEditor(strat)}
-                        disabled={busyAction !== ''}
-                      >
-                        Edit Params
-                      </button>
+                    {declRecord ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-logout"
+                          onClick={() => {
+                            setEditingDeclarative(JSON.parse(JSON.stringify(declRecord)));
+                            setBuilderOpen(true);
+                            window.scrollTo({ top: 350, behavior: 'smooth' });
+                          }}
+                          disabled={busyAction !== '' || strat.status !== 'STOPPED'}
+                          title={strat.status !== 'STOPPED' ? 'Stop strategy before editing' : ''}
+                        >
+                          Edit Strategy
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-strat-stop"
+                          onClick={() => handleDeleteDeclarative(strat.strategy_id)}
+                          disabled={busyAction !== '' || strat.status !== 'STOPPED'}
+                          title={strat.status !== 'STOPPED' ? 'Stop strategy before deleting' : ''}
+                        >
+                          Delete
+                        </button>
+                      </>
+                    ) : (
+                      !isEditing && (
+                        <button
+                          type="button"
+                          className="btn-logout"
+                          onClick={() => openParamEditor(strat)}
+                          disabled={busyAction !== ''}
+                        >
+                          Edit Params
+                        </button>
+                      )
                     )}
                   </div>
                 </div>
+
                 <div className="strategy-metrics">
                   <span>
                     Ticks Processed: <strong>{strat.ticks_processed ?? 0}</strong>
