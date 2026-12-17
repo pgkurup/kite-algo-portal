@@ -611,6 +611,47 @@ class DeclarativeStrategy(BaseStrategy):
             aligned = (mins // tf_mins) * tf_mins
         return dt_ist.replace(hour=aligned // 60, minute=aligned % 60, second=0, microsecond=0)
 
+    def _sync_live_leg_entry_prices(self, tok: int, ltp: float) -> None:
+        if getattr(self, "_is_backtest", False):
+            return
+        active_mode = self.mode or get_trading_mode()
+        for leg in self._open_legs.values():
+            if float(leg.get("entry_price") or 0.0) > 0:
+                continue
+
+            resolved_px = 0.0
+            with db_session() as conn:
+                if leg.get("entry_order_id"):
+                    ord_row = conn.execute(
+                        "SELECT average_price FROM orders WHERE client_order_id = ?",
+                        (leg["entry_order_id"],),
+                    ).fetchone()
+                    if ord_row and float(ord_row["average_price"] or 0.0) > 0:
+                        resolved_px = float(ord_row["average_price"])
+
+                if resolved_px <= 0:
+                    pos_row = conn.execute(
+                        """
+                        SELECT avg_price FROM positions
+                        WHERE mode = ? AND tradingsymbol = ? AND net_qty != 0
+                        """,
+                        (active_mode, leg["tradingsymbol"]),
+                    ).fetchone()
+                    if pos_row and float(pos_row["avg_price"] or 0.0) > 0:
+                        resolved_px = float(pos_row["avg_price"])
+
+            if resolved_px <= 0 and int(leg["instrument_token"]) == tok and ltp > 0:
+                resolved_px = ltp
+
+            if resolved_px > 0:
+                leg["entry_price"] = resolved_px
+                if leg.get("id"):
+                    with db_session() as conn:
+                        conn.execute(
+                            "UPDATE declarative_strategy_legs SET entry_price = ? WHERE id = ?",
+                            (resolved_px, leg["id"]),
+                        )
+
     def on_tick(self, tick: dict) -> None:
         with self._rt_lock:
             tok = int(tick.get("instrument_token") or 0)
@@ -635,7 +676,9 @@ class DeclarativeStrategy(BaseStrategy):
                     leg["ltp"] = ltp
 
             if self._open_legs:
-                self._check_risk_and_time_exits(dt_ist)
+                self._sync_live_leg_entry_prices(tok, ltp)
+                if all(float(l.get("entry_price") or 0.0) > 0 for l in self._open_legs.values()):
+                    self._check_risk_and_time_exits(dt_ist)
 
             if tok != self._spot_token:
                 return
@@ -955,6 +998,7 @@ class DeclarativeStrategy(BaseStrategy):
 
                 leg_record = {
                     "id": db_id,
+                    "entry_order_id": res.get("client_order_id"),  # ⬅️ ADD THIS LINE
                     "leg_id": leg.leg_id,
                     "exchange": contract["exchange"],
                     "tradingsymbol": contract["tradingsymbol"],

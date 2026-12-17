@@ -380,24 +380,42 @@ class NiftyCandleMomentumOptions(BaseStrategy):
 
 
     def on_tick(self, tick: dict) -> None:
-        if not self._open_option_symbol or self._open_entry_price <= 0:
+        if not self._open_option_symbol:
             return
+
+        tok = int(tick.get("instrument_token") or 0)
+        ltp = float(tick.get("ltp") or 0.0)
+
+        # Backfill LIVE entry price from positions (postback) or first option tick
+        if self._open_entry_price <= 0:
+            active_mode = self.mode or get_trading_mode()
+            with db_session() as conn:
+                pos = conn.execute(
+                    """
+                    SELECT avg_price FROM positions
+                    WHERE mode = ? AND tradingsymbol = ? AND net_qty > 0
+                    """,
+                    (active_mode, self._open_option_symbol),
+                ).fetchone()
+            if pos and float(pos["avg_price"] or 0.0) > 0:
+                self._open_entry_price = float(pos["avg_price"])
+            elif tok == self._open_option_token and ltp > 0:
+                self._open_entry_price = ltp
+            else:
+                return
 
         # Check scheduled intraday auto-exit on any subscribed tick (NIFTY or Option)
         tick_ts = tick.get("exchange_timestamp") or tick.get("timestamp")
         if self._is_past_auto_exit_time(tick_ts):
-            tok = int(tick.get("instrument_token") or 0)
-            exit_px = float(tick.get("ltp") or 0.0) if tok == self._open_option_token else 0.0
+            exit_px = ltp if tok == self._open_option_token else 0.0
             self._close_open_option(
                 f"Auto Exit ({self.params.get('auto_exit_time')} IST)",
                 exit_price=exit_px,
             )
             return
 
-        tok = int(tick.get("instrument_token") or 0)
         if self._open_option_token and tok != self._open_option_token:
             return
-        ltp = float(tick.get("ltp") or 0.0)
         if ltp <= 0:
             return
 
@@ -409,6 +427,7 @@ class NiftyCandleMomentumOptions(BaseStrategy):
             self._close_open_option("Target Hit", exit_price=ltp)
         elif sl_pct > 0 and pnl_pct <= -sl_pct:
             self._close_open_option("Stop Loss Hit", exit_price=ltp)
+
 
     def on_candle(self, candle: dict) -> None:
         if self._nifty_token and int(candle["instrument_token"]) != self._nifty_token:
