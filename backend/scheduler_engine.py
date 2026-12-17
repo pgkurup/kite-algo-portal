@@ -16,6 +16,10 @@ from reconciler import reconcile_broker_state
 from strategy_engine import strategy_engine
 from oms import OrderRequest, place_order, get_trading_mode
 from alert_service import alert_service
+from market_data import market_data
+from tick_collector import tick_collector
+from oms import handle_broker_order_update
+from instrument_master import lookup_instrument
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -182,6 +186,23 @@ class MarketSchedulerEngine:
                     kite = get_kite_client()
                     authenticated = True
                     actions.append("Headless TOTP auto-login succeeded")
+                    session = load_session()
+                    if session:
+                        default_tokens = [
+                            int(inst["instrument_token"])
+                            for sym in ("NIFTY 50", "NIFTY BANK")
+                            if (inst := lookup_instrument("NSE", sym))
+                        ]
+                        market_data.set_order_update_callback(handle_broker_order_update)
+                        market_data.start(
+                            api_key=session["api_key"],
+                            access_token=session["access_token"],
+                            default_tokens=default_tokens,
+                        )
+                    if tick_collector.is_recording:
+                        tick_collector._disconnect_ws("Pre-market auto-login refreshed session")
+                        tick_collector._sync_stream_with_schedule()
+
                 except Exception as exc:
                     errors.append(f"Auto-login failed: {exc}")
             else:

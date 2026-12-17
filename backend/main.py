@@ -94,10 +94,14 @@ def _boot_live_services():
         access_token=session["access_token"],
         default_tokens=default_tokens,
     )
+    if tick_collector.is_recording:
+        tick_collector._disconnect_ws("Session refreshed via login")
+        tick_collector._sync_stream_with_schedule()
     try:
         reconcile_broker_state()
     except Exception:
         pass
+
 async def periodic_risk_watchdog_loop(interval_seconds: int = 2):
     while True:
         try:

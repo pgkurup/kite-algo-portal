@@ -143,16 +143,13 @@ class MarketDataStorage:
                 ON market_ticks (trading_symbol, exchange_timestamp DESC);
                 """
             )
-            # <-- ADD THIS BLOCK HERE -->
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_market_ticks_role_token_exch_ts
                 ON market_ticks (instrument_role, instrument_token, exchange_timestamp ASC);
                 """
             )
-            # <-- END NEW BLOCK -->
             conn.commit()
-
 
         # Reclaim disk space after dropping legacy columns (requires autocommit)
         if has_legacy_cols:
@@ -194,7 +191,6 @@ class MarketDataStorage:
         """
         if not self._pool:
             raise RuntimeError("MarketDataStorage pool is not initialized")
-
         sel = selection.strip().upper()
         clean_date = date_from.replace("-", "")[:8]
         filename = f"NIFTY_TICKS_{clean_date}.csv"
@@ -282,7 +278,6 @@ class TickPacketParser:
         token = int(tick["instrument_token"])
         ltp = float(tick["last_price"])
         oi = int(tick.get("oi") or 0)
-
         exch_ts = _to_ist_dt(tick.get("exchange_timestamp")) or fallback_ts
         ltt = _to_ist_dt(tick.get("last_trade_time"))
 
@@ -304,6 +299,8 @@ class TickPacketParser:
             best_ask_px,
             oi,
         )
+
+
 def _parse_hhmm(value: str) -> dt_time:
     parts = value.strip().split(":")
     if len(parts) not in (2, 3):
@@ -332,6 +329,7 @@ class LiveTickCollectionEngine:
 
         self.is_recording = False
         self.is_streaming = False
+        self._connecting_since: float | None = None
         self.start_time_str = "09:00"
         self.stop_time_str = "15:30"
         self._start_time: dt_time = _parse_hhmm(self.start_time_str)
@@ -368,15 +366,27 @@ class LiveTickCollectionEngine:
         if self._start_time < self._stop_time:
             return self._start_time <= current < self._stop_time
         return current >= self._start_time or current < self._stop_time
-
     def _connect_ws(self) -> None:
         if self.is_streaming and self._kws is not None:
             return
+        if self._connecting_since and (time.monotonic() - self._connecting_since) < 10.0:
+            return
+
         session = load_session()
         if not session or not session.get("api_key") or not session.get("access_token"):
             self.last_error = "Cannot connect WebSocket: Kite session not authenticated."
             return
+
+        if self._kws is not None:
+            try:
+                self._kws.close()
+            except Exception:
+                pass
+            self._kws = None
+
         self.last_error = None
+        self._connecting_since = time.monotonic()
+
         kws = KiteTicker(session["api_key"], session["access_token"])
         kws.on_connect = self._on_connect
         kws.on_ticks = self._on_ticks
@@ -384,22 +394,18 @@ class LiveTickCollectionEngine:
         kws.on_close = self._on_close
         kws.connect(threaded=True)
         self._kws = kws
-        self.is_streaming = True
-        log_audit_event(
-            "TICK_STREAM_CONNECTED",
-            f"Connected inside {self.start_time_str}-{self.stop_time_str} IST",
-        )
 
     def _disconnect_ws(self, reason: str = "Outside configured time window") -> None:
-        was_streaming = self.is_streaming or self._kws is not None
+        was_active = self.is_streaming or self._kws is not None
         self.is_streaming = False
+        self._connecting_since = None
         if self._kws:
             try:
                 self._kws.close()
             except Exception:
                 pass
             self._kws = None
-        if was_streaming:
+        if was_active:
             log_audit_event("TICK_STREAM_DISCONNECTED", reason)
 
     def _sync_stream_with_schedule(self) -> None:
@@ -447,7 +453,6 @@ class LiveTickCollectionEngine:
                 role = str(item.get("instrument_role") or "").strip().upper()
                 if tok and sym and role in ("CE", "PE"):
                     new_subs[int(tok)] = {"symbol": sym.strip().upper(), "role": role}
-
             self._subscriptions = new_subs
             new_tokens = set(new_subs.keys())
 
@@ -513,10 +518,17 @@ class LiveTickCollectionEngine:
 
     def _on_connect(self, ws, response) -> None:
         with self._lock:
+            self.is_streaming = True
+            self._connecting_since = None
+            self.last_error = None
             tokens = list(self._subscriptions.keys())
         if tokens:
             ws.subscribe(tokens)
             ws.set_mode(ws.MODE_FULL, tokens)
+        log_audit_event(
+            "TICK_STREAM_CONNECTED",
+            f"Connected inside {self.start_time_str}-{self.stop_time_str} IST | Tokens: {tokens}",
+        )
 
     def _on_ticks(self, ws, ticks: list[dict[str, Any]]) -> None:
         now_ist = datetime.now(IST)
@@ -543,13 +555,19 @@ class LiveTickCollectionEngine:
                 self.last_error = f"Tick parse error: {exc}"
 
     def _on_error(self, ws, code, reason) -> None:
-        if not self.is_recording or not self.is_streaming:
+        if not self.is_recording:
             return
         self.last_error = f"WebSocket error {code}: {reason}"
 
     def _on_close(self, ws, code, reason) -> None:
-        if self.is_recording and self.is_streaming:
+        with self._lock:
+            was_streaming = self.is_streaming
+            self.is_streaming = False
+            self._connecting_since = None
+            self._kws = None
+        if self.is_recording and was_streaming:
             self.last_error = f"WebSocket closed ({code}): {reason}"
+            log_audit_event("TICK_STREAM_CLOSED", f"Code {code}: {reason}", severity="WARN")
 
     def _flush_worker(self) -> None:
         batch: list[tuple[Any, ...]] = []
