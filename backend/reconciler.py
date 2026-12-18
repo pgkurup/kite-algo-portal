@@ -29,22 +29,26 @@ def _current_warn_slot(now_ist: datetime) -> tuple[str, str] | None:
 
 
 def reconcile_broker_state(force_audit_log: bool = True) -> dict:
-    """Reconciles LIVE orders and positions in SQLite with Zerodha's REST API."""
+    """Reconciles LIVE orders and positions safely under live API latency."""
     global _last_logged_warn_slot
 
+    # 1. Complete ALL slow network calls BEFORE opening a SQLite write transaction
     kite = get_kite_client()
     broker_orders = kite.orders()
     broker_net_positions = kite.positions().get("net", [])
+    broker_order_map = {str(o["order_id"]): o for o in broker_orders}
 
     updated_orders = 0
     untracked_orders = 0
     position_mismatches = []
     tokens_to_subscribe = set()
 
-    broker_order_map = {str(o["order_id"]): o for o in broker_orders}
-
+    # 2. Open SQLite transaction ONLY after network responses have arrived
     with db_session() as conn:
-        # 1. Reconcile LIVE orders stored locally
+        # BEGIN IMMEDIATE acquires a write lock immediately so WebSocket postbacks
+        # wait cleanly instead of colliding mid-transaction
+        conn.execute("BEGIN IMMEDIATE")
+
         local_orders = conn.execute(
             """
             SELECT * FROM orders
@@ -63,17 +67,26 @@ def reconcile_broker_state(force_audit_log: bool = True) -> dict:
             b_filled = int(b_ord.get("filled_quantity") or 0)
             b_avg = float(b_ord.get("average_price") or 0.0)
             b_msg = str(b_ord.get("status_message") or "")
-            delta_filled = max(0, b_filled - int(row["filled_qty"]))
+            prev_filled = int(row["filled_qty"])
+
+            # Ignore stale HTTP snapshots if WebSocket already recorded MORE fills
+            if b_filled < prev_filled:
+                continue
+
+            delta_filled = b_filled - prev_filled
 
             if b_status != row["status"] or delta_filled > 0:
-                conn.execute(
+                cur = conn.execute(
                     """
                     UPDATE orders
                     SET status = ?, filled_qty = ?, average_price = ?, status_message = ?, updated_at = ?
-                    WHERE client_order_id = ?
+                    WHERE client_order_id = ? AND filled_qty = ?
                     """,
-                    (b_status, b_filled, b_avg, b_msg, utc_now(), row["client_order_id"]),
+                    (b_status, b_filled, b_avg, b_msg, utc_now(), row["client_order_id"], prev_filled),
                 )
+                if cur.rowcount == 0:
+                    continue  # WebSocket postback updated this row just before our lock
+
                 updated_orders += 1
 
                 if delta_filled > 0 and b_avg > 0:
@@ -90,7 +103,7 @@ def reconcile_broker_state(force_audit_log: bool = True) -> dict:
                         fill_price=b_avg,
                     )
 
-        # 2. Check for external/manual orders on Zerodha not initiated by this OMS
+        # 3. Check external orders & compare net positions inside the SAME locked snapshot
         known_broker_ids = {
             r["broker_order_id"]
             for r in conn.execute(
@@ -101,7 +114,6 @@ def reconcile_broker_state(force_audit_log: bool = True) -> dict:
             if b_id not in known_broker_ids:
                 untracked_orders += 1
 
-        # 3. Compare net broker positions vs local LIVE positions
         local_pos_rows = conn.execute(
             """
             SELECT exchange, tradingsymbol, product, SUM(net_qty) AS total_qty
@@ -115,7 +127,6 @@ def reconcile_broker_state(force_audit_log: bool = True) -> dict:
             for r in local_pos_rows
         }
 
-        # Also collect active PAPER position tokens for live tick subscription
         paper_tokens = conn.execute(
             "SELECT DISTINCT instrument_token FROM positions WHERE mode = 'PAPER' AND net_qty != 0"
         ).fetchall()

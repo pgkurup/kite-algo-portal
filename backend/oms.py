@@ -349,7 +349,7 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
 
 
 def handle_broker_order_update(data: dict):
-    """Processes KiteTicker on_order_update postbacks for LIVE orders."""
+    """Processes KiteTicker on_order_update postbacks safely under out-of-order network latency."""
     broker_id = str(data.get("order_id") or "")
     if not broker_id:
         return
@@ -360,6 +360,7 @@ def handle_broker_order_update(data: dict):
     status_msg = str(data.get("status_message") or "")
 
     with db_session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT * FROM orders WHERE broker_order_id = ?", (broker_id,)
         ).fetchone()
@@ -367,16 +368,22 @@ def handle_broker_order_update(data: dict):
             return
 
         prev_filled = int(row["filled_qty"])
-        delta_filled = max(0, filled_qty - prev_filled)
+        # Drop delayed/out-of-order packets that report fewer fills than we already recorded
+        if filled_qty < prev_filled:
+            return
 
-        conn.execute(
+        delta_filled = filled_qty - prev_filled
+
+        cur = conn.execute(
             """
             UPDATE orders
             SET status = ?, filled_qty = ?, average_price = ?, status_message = ?, updated_at = ?
-            WHERE broker_order_id = ?
+            WHERE broker_order_id = ? AND filled_qty = ?
             """,
-            (new_status, filled_qty, avg_price, status_msg, utc_now(), broker_id),
+            (new_status, filled_qty, avg_price, status_msg, utc_now(), broker_id, prev_filled),
         )
+        if cur.rowcount == 0:
+            return
 
         if delta_filled > 0 and avg_price > 0:
             _apply_fill_to_position(
@@ -401,14 +408,13 @@ def handle_broker_order_update(data: dict):
                 ),
                 severity="INFO",
             )
-        elif new_status in ("REJECTED", "CANCELLED"):
+        elif new_status in ("REJECTED", "CANCELLED") and row["status"] != new_status:
             alert_service.notify_async(
                 event_type="ORDER_EXECUTED",
                 title=f"[{row['mode']}] {row['transaction_type']} {row['tradingsymbol']} {new_status}",
                 message=f"Strategy: {row['strategy_id']}\nReason: {status_msg or 'N/A'}\nOrder ID: {broker_id}",
                 severity="ERROR" if new_status == "REJECTED" else "WARN",
             )
-
 
 
 def list_orders(mode: str | None = None, limit: int = 50) -> list[dict]:
@@ -503,7 +509,8 @@ from collections import defaultdict
 def get_daily_pnl_history(mode: str | None = None, days: int = 30) -> list[dict]:
     """
     Reconstructs daily realized P&L grouped by IST trading date from COMPLETE orders.
-    Uses FIFO/average-cost matching per (exchange, tradingsymbol, product) across time.
+    Resets intraday MIS inventory at every IST day boundary and sorts by created_at
+    so delayed postbacks never invert buy/sell chronological order.
     """
     active_mode = (mode or get_trading_mode()).upper()
 
@@ -517,16 +524,25 @@ def get_daily_pnl_history(mode: str | None = None, days: int = 30) -> list[dict]
                 transaction_type,
                 filled_qty,
                 average_price,
+                created_at,
                 updated_at
             FROM orders
             WHERE mode = ? AND status = 'COMPLETE' AND filled_qty > 0
-            ORDER BY updated_at ASC, rowid ASC
+            ORDER BY created_at ASC, rowid ASC
             """,
             (active_mode,),
         ).fetchall()
 
+        # Check if any orders are currently in-flight (awaiting broker fill confirmation)
+        pending_rows = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM orders
+            WHERE mode = ? AND status IN ('PENDING', 'OPEN', 'TRIGGER PENDING', 'VALIDATION PENDING')
+            """,
+            (active_mode,),
+        ).fetchone()
+        in_flight_count = int(pending_rows["cnt"] or 0)
 
-    # Track running position state per contract to compute realized P&L on exits
     pos_state: dict[tuple[str, str, str], dict] = defaultdict(
         lambda: {"qty": 0, "avg": 0.0}
     )
@@ -538,17 +554,28 @@ def get_daily_pnl_history(mode: str | None = None, days: int = 30) -> list[dict]
             "winning_exits": 0,
             "losing_exits": 0,
             "symbols": set(),
+            "has_in_flight_orders": False,
         }
     )
 
+    current_day = None
+    today_ist = datetime.now(IST).strftime("%Y-%m-%d")
+
     for r in rows:
-        ts_str = r["updated_at"]
+        ts_str = r["created_at"] or r["updated_at"]
         if not ts_str:
             continue
         dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=ZoneInfo("UTC"))
         day_key = dt.astimezone(IST).strftime("%Y-%m-%d")
+
+        # Reset intraday MIS positions when rolling into a new IST trading day
+        if current_day is not None and day_key != current_day:
+            for k in list(pos_state.keys()):
+                if k[2] == "MIS":
+                    del pos_state[k]
+        current_day = day_key
 
         key = (r["exchange"], r["tradingsymbol"], r["product"])
         qty = int(r["filled_qty"])
@@ -586,7 +613,9 @@ def get_daily_pnl_history(mode: str | None = None, days: int = 30) -> list[dict]
 
         state["qty"] = new_qty
 
-    # Sort newest IST date first and limit to requested days
+    if today_ist in daily_stats and in_flight_count > 0:
+        daily_stats[today_ist]["has_in_flight_orders"] = True
+
     sorted_days = sorted(daily_stats.values(), key=lambda x: x["date_ist"], reverse=True)[:days]
     result = []
     for d in sorted_days:
@@ -599,7 +628,10 @@ def get_daily_pnl_history(mode: str | None = None, days: int = 30) -> list[dict]
                 "winning_exits": d["winning_exits"],
                 "losing_exits": d["losing_exits"],
                 "symbols": sorted(d["symbols"]),
+                "has_in_flight_orders": d["has_in_flight_orders"],
             }
         )
     return result
+
+
 

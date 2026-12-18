@@ -659,11 +659,10 @@ class DeclarativeStrategy(BaseStrategy):
                     if pos_row and float(pos_row["avg_price"] or 0.0) > 0:
                         resolved_px = float(pos_row["avg_price"])
 
-            if resolved_px <= 0 and int(leg["instrument_token"]) == tok and ltp > 0:
-                resolved_px = ltp
-
             if resolved_px > 0:
                 leg["entry_price"] = resolved_px
+                if float(leg.get("ltp") or 0.0) <= 0:
+                    leg["ltp"] = resolved_px
                 if leg.get("id"):
                     with db_session() as conn:
                         conn.execute(
@@ -693,10 +692,17 @@ class DeclarativeStrategy(BaseStrategy):
             for leg in self._open_legs.values():
                 if int(leg["instrument_token"]) == tok:
                     leg["ltp"] = ltp
+                    leg["has_live_tick"] = True
 
             if self._open_legs:
                 self._sync_live_leg_entry_prices(tok, ltp)
-                if all(float(l.get("entry_price") or 0.0) > 0 for l in self._open_legs.values()):
+                is_backtest = getattr(self, "_is_backtest", False)
+                if all(
+                    float(l.get("entry_price") or 0.0) > 0
+                    and float(l.get("ltp") or 0.0) > 0
+                    and (is_backtest or l.get("has_live_tick", False))
+                    for l in self._open_legs.values()
+                ):
                     self._check_risk_and_time_exits(dt_ist)
 
             if tok != self._spot_token:
@@ -741,11 +747,13 @@ class DeclarativeStrategy(BaseStrategy):
             self._candles[tf] = buf[-250:]
 
         primary_tf = next(iter(self.definition.signals.values())).timeframe if self.definition.signals else "1m"
-        if self._open_legs and tf == primary_tf and self.definition.risk.max_hold_candles > 0:
+        max_hold = int(self.params.get("max_hold_candles", self.definition.risk.max_hold_candles))
+        if self._open_legs and tf == primary_tf and max_hold > 0:
             self._candles_held += 1
-            if self._candles_held >= self.definition.risk.max_hold_candles:
+            if self._candles_held >= max_hold:
                 self._close_all_legs(f"Max Hold Candles ({self._candles_held}x {tf})")
                 return
+
 
         candle_time_str = candle["timestamp"][11:19]
         if candle_time_str < self.definition.schedule.entry_start:
@@ -1041,11 +1049,11 @@ class DeclarativeStrategy(BaseStrategy):
                 self._close_all_legs("Multi-leg entry rollback")
             raise
     def _compute_pnl_metric(self, total_pnl: float) -> float:
-        basis = self.definition.risk.pnl_basis
+        basis = self.params.get("pnl_basis", self.definition.risk.pnl_basis)
         if basis == "RUPEE":
             return total_pnl
         if basis == "CAPITAL":
-            cap = float(self.definition.risk.allocated_capital or 100000.0)
+            cap = float(self.params.get("allocated_capital", self.definition.risk.allocated_capital) or 100000.0)
             return (total_pnl / cap) * 100.0 if cap > 0 else 0.0
         prem_notional = sum(float(l["entry_price"]) * int(l["quantity"]) for l in self._open_legs.values())
         return (total_pnl / prem_notional) * 100.0 if prem_notional > 0 else 0.0
@@ -1056,6 +1064,10 @@ class DeclarativeStrategy(BaseStrategy):
             return
 
         risk = self.definition.risk
+        pnl_basis = self.params.get("pnl_basis", risk.pnl_basis)
+        allocated_capital = float(self.params.get("allocated_capital", risk.allocated_capital) or 100000.0)
+        combined_target = float(self.params.get("combined_target", risk.combined_target))
+        combined_sl = float(self.params.get("combined_sl", risk.combined_sl))
         total_pnl = 0.0
 
         for leg_id, leg in list(self._open_legs.items()):
@@ -1064,10 +1076,10 @@ class DeclarativeStrategy(BaseStrategy):
             total_pnl += leg_pnl
 
             if risk.leg_target > 0 or risk.leg_sl > 0:
-                if risk.pnl_basis == "RUPEE":
+                if pnl_basis == "RUPEE":
                     leg_metric = leg_pnl
-                elif risk.pnl_basis == "CAPITAL":
-                    leg_metric = (leg_pnl / risk.allocated_capital) * 100.0
+                elif pnl_basis == "CAPITAL":
+                    leg_metric = (leg_pnl / allocated_capital) * 100.0 if allocated_capital > 0 else 0.0
                 else:
                     notional = float(leg["entry_price"]) * int(leg["quantity"])
                     leg_metric = (leg_pnl / notional) * 100.0 if notional > 0 else 0.0
@@ -1083,10 +1095,10 @@ class DeclarativeStrategy(BaseStrategy):
         self._peak_pnl = max(self._peak_pnl, total_pnl)
         metric = self._compute_pnl_metric(total_pnl)
 
-        if risk.combined_target > 0 and metric >= risk.combined_target:
+        if combined_target > 0 and metric >= combined_target:
             self._close_all_legs("Combined Target Hit")
             return
-        if risk.combined_sl > 0 and metric <= -risk.combined_sl:
+        if combined_sl > 0 and metric <= -combined_sl:
             self._close_all_legs("Combined Stop Loss Hit")
             return
 
