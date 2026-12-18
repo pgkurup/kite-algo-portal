@@ -831,130 +831,110 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
         </section>
       </div>
 
-      {/* Bottom Grid: Recent Orders & Audit Log */}
-      <div className="oms-workspace">
-        <section className="panel">
-          <div className="panel-header" style={{ marginBottom: '0.9rem' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <h3 style={{ margin: 0 }}>
-                Recent Orders ({dashboard.trading_mode}) [{orders.length}]
-              </h3>
-              <div className="mode-switch" style={{ marginLeft: '0.5rem' }}>
-                <button
-                  type="button"
-                  className={ordersRange === 'TODAY' ? 'active-paper' : ''}
-                  onClick={() => setOrdersRange('TODAY')}
-                >
-                  Today
-                </button>
-                <button
-                  type="button"
-                  className={ordersRange === '7D' ? 'active-paper' : ''}
-                  onClick={() => setOrdersRange('7D')}
-                >
-                  7 Days
-                </button>
-              </div>
-            </div>
-          </div>
-          {orders.length === 0 ? (
-            <p className="subtitle">
-              No orders placed in {dashboard.trading_mode} mode{' '}
-              {ordersRange === 'TODAY' ? 'today' : 'in the last 7 days'}.
-            </p>
-          ) : (
-            <div
-              className="table-wrapper orders-scroll"
-              style={{ maxHeight: '420px', overflowY: 'auto' }}
-            >
-              <table className="signals-table">
-                <thead>
-                  <tr>
-                    <th>{ordersRange === 'TODAY' ? 'Time (IST)' : 'Date & Time (IST)'}</th>
-                    <th>Symbol</th>
-                    <th>Side</th>
-                    <th className="num">Qty</th>
-                    <th className="num">Fill</th>
-                    <th>Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {orders.map((ord) => (
-                    <tr key={ord.client_order_id}>
-                      <td
-                        style={{
-                          color: 'var(--text-secondary)',
-                          fontSize: '0.8rem',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {ord.created_at
-                          ? ordersRange === 'TODAY'
-                            ? new Date(ord.created_at).toLocaleTimeString('en-IN', {
-                                timeZone: 'Asia/Kolkata',
-                                hour: '2-digit',
-                                minute: '2-digit',
-                                second: '2-digit',
-                              })
-                            : new Date(ord.created_at).toLocaleString('en-IN', {
-                                timeZone: 'Asia/Kolkata',
-                                day: '2-digit',
-                                month: 'short',
-                                hour: '2-digit',
-                                minute: '2-digit',
-                                second: '2-digit',
-                              })
-                          : '—'}
-                      </td>
-                      <td className="ticker-cell">{ord.tradingsymbol}</td>
-                      <td
-                        className={
-                          ord.transaction_type === 'BUY' ? 'pos-text' : 'neg-text'
-                        }
-                      >
-                        {ord.transaction_type}
-                      </td>
-                      <td className="num">
-                        {ord.filled_qty}/{ord.quantity}
-                      </td>
-                      <td className="num">
-                        {ord.average_price > 0
-                          ? `₹${Number(ord.average_price).toFixed(2)}`
-                          : '—'}
-                      </td>
-                      <td>
-                        <span
-                          className={`status-pill st-${ord.status.toLowerCase()}`}
-                        >
-                          {ord.status}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-
-        <section className="panel">
-          <h3 style={{ marginBottom: '0.9rem' }}>System Audit Log</h3>
-          <div className="audit-list">
-            {auditEvents.map((ev) => (
-              <div
-                key={ev.id}
-                className={`audit-item sev-${ev.severity.toLowerCase()}`}
+      {/* Bottom Section: Recent Orders */}
+      <section className="panel" style={{ marginTop: '1rem' }}>
+        <div className="panel-header" style={{ marginBottom: '0.9rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <h3 style={{ margin: 0 }}>
+              Recent Orders ({dashboard.trading_mode}) [{orders.length}]
+            </h3>
+            <div className="mode-switch" style={{ marginLeft: '0.5rem' }}>
+              <button
+                type="button"
+                className={ordersRange === 'TODAY' ? 'active-paper' : ''}
+                onClick={() => setOrdersRange('TODAY')}
               >
-                <div className="audit-meta">
-                  <span>{ev.event_type}</span>
-                  <span>{new Date(ev.created_at).toLocaleTimeString()}</span>
-                </div>
-                <div>{ev.message}</div>
-              </div>
-            ))}
+                Today
+              </button>
+              <button
+                type="button"
+                className={ordersRange === '7D' ? 'active-paper' : ''}
+                onClick={() => setOrdersRange('7D')}
+              >
+                7 Days
+              </button>
+            </div>
           </div>
-        </section>
-      </div>
+        </div>
+        {orders.length === 0 ? (
+          <p className="subtitle">
+            No orders placed in {dashboard.trading_mode} mode{' '}
+            {ordersRange === 'TODAY' ? 'today' : 'in the last 7 days'}.
+          </p>
+        ) : (
+          <div
+            className="table-wrapper orders-scroll"
+            style={{ maxHeight: '420px', overflowY: 'auto' }}
+          >
+            <table className="signals-table">
+              <thead>
+                <tr>
+                  <th>{ordersRange === 'TODAY' ? 'Time (IST)' : 'Date & Time (IST)'}</th>
+                  <th>Symbol</th>
+                  <th>Side</th>
+                  <th className="num">Qty</th>
+                  <th className="num">Fill</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {orders.map((ord) => (
+                  <tr key={ord.client_order_id}>
+                    <td
+                      style={{
+                        color: 'var(--text-secondary)',
+                        fontSize: '0.8rem',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {ord.created_at
+                        ? ordersRange === 'TODAY'
+                          ? new Date(ord.created_at).toLocaleTimeString('en-IN', {
+                              timeZone: 'Asia/Kolkata',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit',
+                            })
+                          : new Date(ord.created_at).toLocaleString('en-IN', {
+                              timeZone: 'Asia/Kolkata',
+                              day: '2-digit',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit',
+                            })
+                        : '—'}
+                    </td>
+                    <td className="ticker-cell">{ord.tradingsymbol}</td>
+                    <td
+                      className={
+                        ord.transaction_type === 'BUY' ? 'pos-text' : 'neg-text'
+                      }
+                    >
+                      {ord.transaction_type}
+                    </td>
+                    <td className="num">
+                      {ord.filled_qty}/{ord.quantity}
+                    </td>
+                    <td className="num">
+                      {ord.average_price > 0
+                        ? `₹${Number(ord.average_price).toFixed(2)}`
+                        : '—'}
+                    </td>
+                    <td>
+                      <span
+                        className={`status-pill st-${ord.status.toLowerCase()}`}
+                      >
+                        {ord.status}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

@@ -379,6 +379,30 @@ class LiveTickCollectionEngine:
 
         if self._kws is not None:
             try:
+                self._kws.stop_retry()
+                self._kws.close()
+            except Exception:
+                pass
+            self._kws = None
+
+        self._connecting_since = time.monotonic()
+
+        kws = KiteTicker(session["api_key"], session["access_token"])
+        kws.on_connect = self._on_connect
+        kws.on_ticks = self._on_ticks
+        kws.on_error = self._on_error
+        kws.on_close = self._on_close
+        kws.connect(threaded=True)
+        self._kws = kws
+
+
+        session = load_session()
+        if not session or not session.get("api_key") or not session.get("access_token"):
+            self.last_error = "Cannot connect WebSocket: Kite session not authenticated."
+            return
+
+        if self._kws is not None:
+            try:
                 self._kws.close()
             except Exception:
                 pass
@@ -565,9 +589,14 @@ class LiveTickCollectionEngine:
             self.is_streaming = False
             self._connecting_since = None
             self._kws = None
-        if self.is_recording and was_streaming:
-            self.last_error = f"WebSocket closed ({code}): {reason}"
-            log_audit_event("TICK_STREAM_CLOSED", f"Code {code}: {reason}", severity="WARN")
+        if self.is_recording:
+            if not self.last_error:
+                self.last_error = (
+                    f"WebSocket closed ({code}): {reason or 'Handshake failed — re-login to Kite'}"
+                )
+            if was_streaming:
+                log_audit_event("TICK_STREAM_CLOSED", f"Code {code}: {reason}", severity="WARN")
+
 
     def _flush_worker(self) -> None:
         batch: list[tuple[Any, ...]] = []

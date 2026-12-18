@@ -63,7 +63,7 @@ from risk_engine import check_daily_loss_guardrail, _ensure_ist_daily_rollover
 from fastapi import Response
 from pydantic import BaseModel
 from tick_collector import market_data_storage, tick_collector
-
+from datetime import datetime, timedelta, timezone
 from oms import (
     OrderRequest,
     get_trading_mode,
@@ -541,6 +541,27 @@ def api_dashboard():
         "orders": list_orders(mode=mode, limit=1000),
         "audit_events": events,
     }
+
+@app.get("/api/audit-logs")
+def api_audit_logs(days: int = 30, limit: int = 5000):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with db_session() as conn:
+        events = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, event_type, severity, message, metadata_json, created_at
+                FROM audit_events
+                WHERE created_at >= ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (cutoff, limit),
+            ).fetchall()
+        ]
+    return {"audit_events": events}
+
+
 # --- Historical Strategy Backtester (Phase 4B) ---
 class ExtendedBacktestRequest(BacktestRequest):
     data_source: str = "kite_historical"  # "kite_historical" | "local_ticks"
