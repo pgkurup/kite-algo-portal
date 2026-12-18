@@ -91,6 +91,8 @@ class StrikeSpec(BaseModel):
     fixed_strike: float | None = None
     target_premium: float | None = None
     target_delta: float | None = None
+
+
 class LegSpec(BaseModel):
     leg_id: str = Field(min_length=1, max_length=32)
     action: Literal["BUY", "SELL"]
@@ -188,6 +190,7 @@ def xml_to_declarative_json(xml_text: str) -> dict[str, Any]:
             return default
         el = node.find(tag)
         return el.text.strip() if el is not None and el.text else default
+
     op_map = {
         "GREATER_THAN": "GT", "GT": "GT",
         "GREATER_THAN_OR_EQUAL": "GTE", "GTE": "GTE",
@@ -260,6 +263,7 @@ def xml_to_declarative_json(xml_text: str) -> dict[str, Any]:
                                 "field": (cond.get("field") or "CLOSE").upper(),
                                 "tf": cond.get("timeframe"),
                                 "period": int(cond.get("period") or 14),
+                                "multiplier": float(cond.get("multiplier") or 2.0),
                                 "offset": float(cond.get("offset") or 0.0),
                             },
                             "op": op_map.get(op_raw, "GT"),
@@ -392,6 +396,7 @@ def _compute_operand_raw(op: OperandSpec, candles_by_tf: dict[str, list[dict]], 
 
     if field in ("OPEN", "HIGH", "LOW", "CLOSE"):
         return float(rows[-1][field.lower()])
+
     closes = [float(r["close"]) for r in rows]
     highs = [float(r["high"]) for r in rows]
     lows = [float(r["low"]) for r in rows]
@@ -485,6 +490,8 @@ def _compute_operand(op: OperandSpec, candles_by_tf: dict[str, list[dict]], defa
     if val is None:
         return None
     return val + float(op.offset or 0.0)
+
+
 class DeclarativeStrategy(BaseStrategy):
     def __init__(self, definition: DeclarativeStrategyDefinition):
         self.definition = definition
@@ -508,6 +515,7 @@ class DeclarativeStrategy(BaseStrategy):
         self._current_buckets: dict[str, dict] = {}
         self._prev_rule_vals: dict[str, tuple[float | None, float | None]] = {}
         self._open_legs: dict[str, dict] = {}
+        self._entering_batch: bool = False
         self._peak_pnl: float = 0.0
         self._entries_today: int = 0
         self._entry_date: str | None = None
@@ -543,25 +551,26 @@ class DeclarativeStrategy(BaseStrategy):
             self._prev_rule_vals = {}
             self._peak_pnl = 0.0
             self._candles_held = 0
+            self._entering_batch = False
             self._restore_open_legs_from_db()
             self._warmup_from_timescaledb(self._spot_token)
 
     def on_stop(self) -> None:
         with self._rt_lock:
             active_mode = self.mode or get_trading_mode()
-            with db_session() as conn:
-                conn.execute(
-                    """
-                    UPDATE declarative_strategy_legs
-                    SET status = 'CLOSED', closed_at = ?
-                    WHERE strategy_id = ? AND mode = ? AND status = 'OPEN'
-                    """,
-                    (utc_now(), self.strategy_id, active_mode),
+            # Do not silently mark OPEN legs CLOSED in DB if broker positions may still be open;
+            # log an explicit warning so the operator knows open positions were detached.
+            if self._open_legs:
+                syms = [f"{l['tradingsymbol']}({l['action']} {l['quantity']})" for l in self._open_legs.values()]
+                log_audit_event(
+                    "DECL_STOPPED_WITH_OPEN_LEGS",
+                    f"[{self.strategy_id}] Stopped in {active_mode} with {len(self._open_legs)} active leg(s) still open: {', '.join(syms)}. Square off manually or via Kill Switch if needed.",
+                    severity="WARN",
                 )
             self._open_legs.clear()
             self._peak_pnl = 0.0
             self._candles_held = 0
-
+            self._entering_batch = False
 
     def _restore_open_legs_from_db(self) -> None:
         active_mode = self.mode or get_trading_mode()
@@ -694,7 +703,8 @@ class DeclarativeStrategy(BaseStrategy):
                     leg["ltp"] = ltp
                     leg["has_live_tick"] = True
 
-            if self._open_legs:
+            # Never evaluate combined SL/Target while a multi-leg batch is mid-entry
+            if self._open_legs and not self._entering_batch:
                 self._sync_live_leg_entry_prices(tok, ltp)
                 is_backtest = getattr(self, "_is_backtest", False)
                 if all(
@@ -754,7 +764,6 @@ class DeclarativeStrategy(BaseStrategy):
                 self._close_all_legs(f"Max Hold Candles ({self._candles_held}x {tf})")
                 return
 
-
         candle_time_str = candle["timestamp"][11:19]
         if candle_time_str < self.definition.schedule.entry_start:
             return
@@ -769,7 +778,7 @@ class DeclarativeStrategy(BaseStrategy):
 
             if sig_name == self.definition.exit_signal and self._open_legs:
                 self._close_all_legs(f"Signal Exit ({sig_name})")
-            elif not self._open_legs:
+            elif not self._open_legs and not self._entering_batch:
                 if has_leg_triggers:
                     matching_legs = [
                         leg for leg in self.definition.legs
@@ -943,6 +952,9 @@ class DeclarativeStrategy(BaseStrategy):
         spot: float,
         target_legs: list[LegSpec] | None = None,
     ) -> None:
+        if self._open_legs or self._entering_batch:
+            return
+
         today_str = dt_ist.strftime("%Y-%m-%d")
         if self._entry_date != today_str:
             self._entry_date = today_str
@@ -971,6 +983,7 @@ class DeclarativeStrategy(BaseStrategy):
         active_mode = self.mode or get_trading_mode()
         entered_legs: list[dict] = []
         is_backtest = getattr(self, "_is_backtest", False)
+        self._entering_batch = True
 
         try:
             for leg, contract in resolved:
@@ -990,9 +1003,10 @@ class DeclarativeStrategy(BaseStrategy):
                 )
 
                 fill_px = float(res.get("average_price") or 0.0)
-                if fill_px <= 0 and not is_backtest:
+                if fill_px <= 0 and not is_backtest and active_mode == "PAPER":
                     t = market_data.get_tick(tok)
                     fill_px = float(t["ltp"]) if t else 0.0
+
 
                 db_id = None
                 if not is_backtest:
@@ -1025,7 +1039,7 @@ class DeclarativeStrategy(BaseStrategy):
 
                 leg_record = {
                     "id": db_id,
-                    "entry_order_id": res.get("client_order_id"),  # ⬅️ ADD THIS LINE
+                    "entry_order_id": res.get("client_order_id"),
                     "leg_id": leg.leg_id,
                     "exchange": contract["exchange"],
                     "tradingsymbol": contract["tradingsymbol"],
@@ -1045,9 +1059,20 @@ class DeclarativeStrategy(BaseStrategy):
             if not is_backtest:
                 strategy_engine.refresh_subscriptions()
         except Exception:
-            if entered_legs:
-                self._close_all_legs("Multi-leg entry rollback")
+            # Roll back ONLY the legs entered in this failed batch
+            for failed_leg in entered_legs:
+                try:
+                    self._close_single_leg(failed_leg["leg_id"], "Multi-leg entry rollback")
+                except Exception as rb_exc:
+                    log_audit_event(
+                        "ROLLBACK_ERROR",
+                        f"[{self.strategy_id}] Rollback failed for {failed_leg['leg_id']}: {rb_exc}",
+                        severity="ERROR",
+                    )
             raise
+        finally:
+            self._entering_batch = False
+
     def _compute_pnl_metric(self, total_pnl: float) -> float:
         basis = self.params.get("pnl_basis", self.definition.risk.pnl_basis)
         if basis == "RUPEE":
@@ -1121,20 +1146,28 @@ class DeclarativeStrategy(BaseStrategy):
             product=leg["product"],
             reason=reason,
         )
-        exit_px = float(res.get("average_price") or leg["ltp"] or 0.0)
-        with db_session() as conn:
-            conn.execute(
-                """
-                UPDATE declarative_strategy_legs
-                SET status = 'CLOSED', exit_order_id = ?, exit_price = ?, closed_at = ?
-                WHERE id = ?
-                """,
-                (res.get("client_order_id"), exit_px, utc_now(), leg["id"]),
+        if str(res.get("status") or "").upper() in ("REJECTED", "CANCELLED"):
+            raise RuntimeError(
+                f"Exit order for {leg['tradingsymbol']} was {res.get('status')}: {res.get('status_message') or ''}"
             )
+        exit_px = float(res.get("average_price") or leg["ltp"] or 0.0)
+        if leg.get("id"):
+            with db_session() as conn:
+                conn.execute(
+                    """
+                    UPDATE declarative_strategy_legs
+                    SET status = 'CLOSED', exit_order_id = ?, exit_price = ?, closed_at = ?
+                    WHERE id = ?
+                    """,
+                    (res.get("client_order_id"), exit_px, utc_now(), leg["id"]),
+                )
         del self._open_legs[leg_id]
         if not self._open_legs:
+            self._candles_held = 0
             self._last_exit_ts = self._last_tick_ts or datetime.now(timezone.utc).timestamp()
-        strategy_engine.refresh_subscriptions()
+        if not getattr(self, "_is_backtest", False):
+            strategy_engine.refresh_subscriptions()
+
 
     def _close_all_legs(self, reason: str) -> None:
         for leg_id in list(self._open_legs.keys()):
@@ -1155,6 +1188,7 @@ class DeclarativeStrategyService:
                     f"Failed to load declarative strategy {r['strategy_id']}: {exc}",
                     severity="ERROR",
                 )
+
     def _register_or_replace(self, defn: DeclarativeStrategyDefinition) -> DeclarativeStrategy:
         strat = DeclarativeStrategy(defn)
         strategy_engine.register(strat)
@@ -1172,7 +1206,6 @@ class DeclarativeStrategyService:
                 (defn.strategy_id, strat.name, strat.description, json.dumps(strat.params), utc_now()),
             )
         return strat
-
 
     def validate_definition(self, payload: dict[str, Any]) -> dict[str, Any]:
         defn = DeclarativeStrategyDefinition.model_validate(payload)

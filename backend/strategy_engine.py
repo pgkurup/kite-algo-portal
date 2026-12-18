@@ -8,10 +8,7 @@ from instrument_master import lookup_instrument, get_option_expiries, get_option
 from market_data import market_data
 from oms import OrderRequest, place_order, get_trading_mode
 from risk_engine import get_risk_limits
-from oms import get_trading_mode
-from database import log_audit_event
 from alert_service import alert_service
-
 
 
 class BaseStrategy(ABC):
@@ -35,7 +32,6 @@ class BaseStrategy(ABC):
         self.signals_emitted: int = 0
         self.last_signal_at: str | None = None
         self._candle_buckets: dict[int, dict] = {}
-
 
     @abstractmethod
     def get_subscriptions(self) -> list[int]:
@@ -123,7 +119,7 @@ class BaseStrategy(ABC):
             raise ValueError(f"Strategy {self.strategy_id} is {self.status}; order rejected.")
 
         active_mode = self.mode or get_trading_mode()
-        limits = get_risk_limits()
+        limits = get_risk_limits(mode=active_mode)
         if limits.get("kill_switch_active"):
             raise ValueError("Kill Switch is active; strategy order blocked.")
 
@@ -171,83 +167,92 @@ class EquityTickBreakout(BaseStrategy):
 
     def __init__(self):
         super().__init__()
+        self._rt_lock = threading.RLock()
+        self._in_flight: set[str] = set()
         self._token_to_symbol: dict[int, str] = {}
         self._anchor_price: dict[str, float] = {}
         self._active_side: dict[str, str] = {}
         self._entry_price: dict[str, float] = {}
 
     def get_subscriptions(self) -> list[int]:
-        self._token_to_symbol.clear()
-        tokens = []
-        for sym in self.params.get("symbols", []):
-            inst = lookup_instrument("NSE", sym.strip().upper())
-            if inst:
-                tok = int(inst["instrument_token"])
-                self._token_to_symbol[tok] = inst["tradingsymbol"]
-                tokens.append(tok)
-        return tokens
+        with self._rt_lock:
+            self._token_to_symbol.clear()
+            tokens = []
+            for sym in self.params.get("symbols", []):
+                inst = lookup_instrument("NSE", sym.strip().upper())
+                if inst:
+                    tok = int(inst["instrument_token"])
+                    self._token_to_symbol[tok] = inst["tradingsymbol"]
+                    tokens.append(tok)
+            return tokens
 
     def on_start(self) -> None:
-        self._anchor_price.clear()
-        self._active_side.clear()
-        self._entry_price.clear()
+        with self._rt_lock:
+            self._in_flight.clear()
+            self._anchor_price.clear()
+            self._active_side.clear()
+            self._entry_price.clear()
 
     def on_tick(self, tick: dict) -> None:
-        tok = int(tick["instrument_token"])
-        sym = self._token_to_symbol.get(tok)
-        ltp = float(tick.get("ltp") or 0.0)
-        if not sym or ltp <= 0:
-            return
+        with self._rt_lock:
+            tok = int(tick["instrument_token"])
+            sym = self._token_to_symbol.get(tok)
+            ltp = float(tick.get("ltp") or 0.0)
+            if not sym or ltp <= 0:
+                return
 
-        if sym not in self._anchor_price:
-            self._anchor_price[sym] = ltp
-            return
+            if sym in self._in_flight:
+                return
 
-        qty = int(self.params.get("quantity", 5))
-        product = str(self.params.get("product", "MIS")).upper()
-        threshold = float(self.params.get("threshold_pct", 0.6)) / 100.0
-        target = float(self.params.get("target_pct", 1.0)) / 100.0
-        sl = float(self.params.get("sl_pct", 0.5)) / 100.0
-
-        side = self._active_side.get(sym)
-        if not side:
-            anchor = self._anchor_price[sym]
-            move = (ltp - anchor) / anchor
-            if move >= threshold:
-                self.submit_signal(
-                    exchange="NSE",
-                    tradingsymbol=sym,
-                    transaction_type="BUY",
-                    quantity=qty,
-                    product=product,
-                )
-                self._active_side[sym] = "BUY"
-                self._entry_price[sym] = ltp
-            elif move <= -threshold:
-                self.submit_signal(
-                    exchange="NSE",
-                    tradingsymbol=sym,
-                    transaction_type="SELL",
-                    quantity=qty,
-                    product=product,
-                )
-                self._active_side[sym] = "SELL"
-                self._entry_price[sym] = ltp
-        else:
-            entry = self._entry_price[sym]
-            pnl_pct = ((ltp - entry) / entry) if side == "BUY" else ((entry - ltp) / entry)
-            if pnl_pct >= target or pnl_pct <= -sl:
-                exit_side = "SELL" if side == "BUY" else "BUY"
-                self.submit_signal(
-                    exchange="NSE",
-                    tradingsymbol=sym,
-                    transaction_type=exit_side,
-                    quantity=qty,
-                    product=product,
-                )
-                del self._active_side[sym]
-                del self._entry_price[sym]
+            if sym not in self._anchor_price:
                 self._anchor_price[sym] = ltp
+                return
+
+            qty = int(self.params.get("quantity", 5))
+            product = str(self.params.get("product", "MIS")).upper()
+            threshold = float(self.params.get("threshold_pct", 0.6)) / 100.0
+            target = float(self.params.get("target_pct", 1.0)) / 100.0
+            sl = float(self.params.get("sl_pct", 0.5)) / 100.0
+
+            side = self._active_side.get(sym)
+            if not side:
+                anchor = self._anchor_price[sym]
+                move = (ltp - anchor) / anchor
+                entry_side = "BUY" if move >= threshold else ("SELL" if move <= -threshold else None)
+                if entry_side:
+                    self._in_flight.add(sym)
+                    try:
+                        res = self.submit_signal(
+                            exchange="NSE",
+                            tradingsymbol=sym,
+                            transaction_type=entry_side,
+                            quantity=qty,
+                            product=product,
+                        )
+                        fill_px = float(res.get("average_price") or 0.0) or ltp
+                        self._active_side[sym] = entry_side
+                        self._entry_price[sym] = fill_px
+                    finally:
+                        self._in_flight.discard(sym)
+            else:
+                entry = self._entry_price[sym]
+                pnl_pct = ((ltp - entry) / entry) if side == "BUY" else ((entry - ltp) / entry)
+                if pnl_pct >= target or pnl_pct <= -sl:
+                    exit_side = "SELL" if side == "BUY" else "BUY"
+                    self._in_flight.add(sym)
+                    try:
+                        self.submit_signal(
+                            exchange="NSE",
+                            tradingsymbol=sym,
+                            transaction_type=exit_side,
+                            quantity=qty,
+                            product=product,
+                        )
+                        del self._active_side[sym]
+                        del self._entry_price[sym]
+                        self._anchor_price[sym] = ltp
+                    finally:
+                        self._in_flight.discard(sym)
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +279,8 @@ class NiftyCandleMomentumOptions(BaseStrategy):
 
     def __init__(self):
         super().__init__()
+        self._rt_lock = threading.RLock()
+        self._order_in_flight: bool = False
         self._nifty_token: int | None = None
         self._open_option_symbol: str | None = None
         self._open_option_token: int | None = None
@@ -283,22 +290,25 @@ class NiftyCandleMomentumOptions(BaseStrategy):
         self._cooldown_remaining: int = 0
 
     def get_subscriptions(self) -> list[int]:
-        tokens = []
-        inst = lookup_instrument("NSE", "NIFTY 50")
-        if inst:
-            self._nifty_token = int(inst["instrument_token"])
-            tokens.append(self._nifty_token)
-        if self._open_option_token:
-            tokens.append(self._open_option_token)
-        return tokens
+        with self._rt_lock:
+            tokens = []
+            inst = lookup_instrument("NSE", "NIFTY 50")
+            if inst:
+                self._nifty_token = int(inst["instrument_token"])
+                tokens.append(self._nifty_token)
+            if self._open_option_token:
+                tokens.append(self._open_option_token)
+            return tokens
 
     def on_start(self) -> None:
-        self._open_option_symbol = None
-        self._open_option_token = None
-        self._open_entry_price = 0.0
-        self._open_qty = 0
-        self._candles_held = 0
-        self._cooldown_remaining = 0
+        with self._rt_lock:
+            self._order_in_flight = False
+            self._open_option_symbol = None
+            self._open_option_token = None
+            self._open_entry_price = 0.0
+            self._open_qty = 0
+            self._candles_held = 0
+            self._cooldown_remaining = 0
 
     def _pick_atm_option(self, spot: float, option_type: str) -> dict | None:
         expiries = get_option_expiries("NIFTY")
@@ -334,7 +344,6 @@ class NiftyCandleMomentumOptions(BaseStrategy):
         except Exception:
             return True
 
-        
     def _is_past_auto_exit_time(self, ts_val: Any = None) -> bool:
         exit_str = str(self.params.get("auto_exit_time") or "").strip()
         if not exit_str or ":" not in exit_str:
@@ -357,144 +366,153 @@ class NiftyCandleMomentumOptions(BaseStrategy):
         except Exception:
             return False
 
-
     def _close_open_option(self, reason: str, exit_price: float = 0.0) -> None:
-        if not self._open_option_symbol or self._open_qty <= 0:
+        if not self._open_option_symbol or self._open_qty <= 0 or self._order_in_flight:
             return
         product = str(self.params.get("product", "MIS")).upper()
-        self.submit_signal(
-            exchange="NFO",
-            tradingsymbol=self._open_option_symbol,
-            transaction_type="SELL",
-            quantity=self._open_qty,
-            product=product,
-            price=exit_price,
-            reason=reason,
-        )
-        self._open_option_symbol = None
-        self._open_option_token = None
-        self._open_entry_price = 0.0
-        self._open_qty = 0
-        self._candles_held = 0
-        self._cooldown_remaining = max(0, int(self.params.get("cooldown_candles", 2)))
-
+        self._order_in_flight = True
+        try:
+            self.submit_signal(
+                exchange="NFO",
+                tradingsymbol=self._open_option_symbol,
+                transaction_type="SELL",
+                quantity=self._open_qty,
+                product=product,
+                price=exit_price,
+                reason=reason,
+            )
+            self._open_option_symbol = None
+            self._open_option_token = None
+            self._open_entry_price = 0.0
+            self._open_qty = 0
+            self._candles_held = 0
+            self._cooldown_remaining = max(0, int(self.params.get("cooldown_candles", 2)))
+            strategy_engine.refresh_subscriptions()
+        finally:
+            self._order_in_flight = False
 
     def on_tick(self, tick: dict) -> None:
-        if not self._open_option_symbol:
-            return
-
-        tok = int(tick.get("instrument_token") or 0)
-        ltp = float(tick.get("ltp") or 0.0)
-
-        # Backfill LIVE entry price from positions (postback) or first option tick
-        if self._open_entry_price <= 0:
-            active_mode = self.mode or get_trading_mode()
-            with db_session() as conn:
-                pos = conn.execute(
-                    """
-                    SELECT avg_price FROM positions
-                    WHERE mode = ? AND tradingsymbol = ? AND net_qty > 0
-                    """,
-                    (active_mode, self._open_option_symbol),
-                ).fetchone()
-            if pos and float(pos["avg_price"] or 0.0) > 0:
-                self._open_entry_price = float(pos["avg_price"])
-            elif tok == self._open_option_token and ltp > 0:
-                self._open_entry_price = ltp
-            else:
+        with self._rt_lock:
+            if not self._open_option_symbol or self._order_in_flight:
                 return
 
-        # Check scheduled intraday auto-exit on any subscribed tick (NIFTY or Option)
-        tick_ts = tick.get("exchange_timestamp") or tick.get("timestamp")
-        if self._is_past_auto_exit_time(tick_ts):
-            exit_px = ltp if tok == self._open_option_token else 0.0
-            self._close_open_option(
-                f"Auto Exit ({self.params.get('auto_exit_time')} IST)",
-                exit_price=exit_px,
-            )
-            return
+            tok = int(tick.get("instrument_token") or 0)
+            ltp = float(tick.get("ltp") or 0.0)
 
-        if self._open_option_token and tok != self._open_option_token:
-            return
-        if ltp <= 0:
-            return
+            # Backfill LIVE entry price from positions (postback) or first option tick
+            if self._open_entry_price <= 0:
+                active_mode = self.mode or get_trading_mode()
+                with db_session() as conn:
+                    pos = conn.execute(
+                        """
+                        SELECT avg_price FROM positions
+                        WHERE mode = ? AND tradingsymbol = ? AND net_qty > 0
+                        """,
+                        (active_mode, self._open_option_symbol),
+                    ).fetchone()
+                if pos and float(pos["avg_price"] or 0.0) > 0:
+                    self._open_entry_price = float(pos["avg_price"])
+                elif tok == self._open_option_token and ltp > 0:
+                    self._open_entry_price = ltp
+                else:
+                    return
 
-        pnl_pct = ((ltp - self._open_entry_price) / self._open_entry_price) * 100.0
-        target_pct = float(self.params.get("target_pct", 12.0))
-        sl_pct = float(self.params.get("sl_pct", 6.0))
+            # Check scheduled intraday auto-exit on any subscribed tick (NIFTY or Option)
+            tick_ts = tick.get("exchange_timestamp") or tick.get("timestamp")
+            if self._is_past_auto_exit_time(tick_ts):
+                exit_px = ltp if tok == self._open_option_token else 0.0
+                self._close_open_option(
+                    f"Auto Exit ({self.params.get('auto_exit_time')} IST)",
+                    exit_price=exit_px,
+                )
+                return
 
-        if target_pct > 0 and pnl_pct >= target_pct:
-            self._close_open_option("Target Hit", exit_price=ltp)
-        elif sl_pct > 0 and pnl_pct <= -sl_pct:
-            self._close_open_option("Stop Loss Hit", exit_price=ltp)
+            if self._open_option_token and tok != self._open_option_token:
+                return
+            if ltp <= 0:
+                return
 
+            pnl_pct = ((ltp - self._open_entry_price) / self._open_entry_price) * 100.0
+            target_pct = float(self.params.get("target_pct", 12.0))
+            sl_pct = float(self.params.get("sl_pct", 6.0))
+
+            if target_pct > 0 and pnl_pct >= target_pct:
+                self._close_open_option("Target Hit", exit_price=ltp)
+            elif sl_pct > 0 and pnl_pct <= -sl_pct:
+                self._close_open_option("Stop Loss Hit", exit_price=ltp)
 
     def on_candle(self, candle: dict) -> None:
-        if self._nifty_token and int(candle["instrument_token"]) != self._nifty_token:
-            return
-
-        # Manage existing option position
-        if self._open_option_symbol:
-            if self._is_past_auto_exit_time(candle.get("minute")):
-                self._close_open_option(f"Auto Exit ({self.params.get('auto_exit_time')} IST)")
+        with self._rt_lock:
+            if self._nifty_token and int(candle["instrument_token"]) != self._nifty_token:
                 return
 
-            self._candles_held += 1
-            hold_limit = int(self.params.get("hold_candles", 3))
-            if hold_limit > 0 and self._candles_held >= hold_limit:
-                self._close_open_option("Time Exit")
-            return
+            if self._order_in_flight:
+                return
 
-        if self._cooldown_remaining > 0:
-            self._cooldown_remaining -= 1
-            return
+            # Manage existing option position
+            if self._open_option_symbol:
+                if self._is_past_auto_exit_time(candle.get("minute")):
+                    self._close_open_option(f"Auto Exit ({self.params.get('auto_exit_time')} IST)")
+                    return
 
-        if not self._is_within_market_window(candle.get("minute")):
-            return
+                self._candles_held += 1
+                hold_limit = int(self.params.get("hold_candles", 3))
+                if hold_limit > 0 and self._candles_held >= hold_limit:
+                    self._close_open_option("Time Exit")
+                return
 
+            if self._cooldown_remaining > 0:
+                self._cooldown_remaining -= 1
+                return
 
-        body = float(candle["close"]) - float(candle["open"])
-        min_pts = float(self.params.get("min_candle_pts", 18.0))
-        if abs(body) < min_pts:
-            return
+            if not self._is_within_market_window(candle.get("minute")):
+                return
 
-        opt_type = "CE" if body > 0 else "PE"
-        contract = self._pick_atm_option(float(candle["close"]), opt_type)
-        if not contract:
-            return
+            body = float(candle["close"]) - float(candle["open"])
+            min_pts = float(self.params.get("min_candle_pts", 18.0))
+            if abs(body) < min_pts:
+                return
 
-        product = str(self.params.get("product", "MIS")).upper()
-        lot_size = int(contract.get("lot_size") or 65)
-        qty = lot_size * max(1, int(self.params.get("lots", 1)))
-        opt_token = int(contract["instrument_token"])
-        self._open_option_token = opt_token
-        strategy_engine.refresh_subscriptions()
+            opt_type = "CE" if body > 0 else "PE"
+            contract = self._pick_atm_option(float(candle["close"]), opt_type)
+            if not contract:
+                return
 
-        try:
-            res = self.submit_signal(
-                exchange="NFO",
-                tradingsymbol=contract["tradingsymbol"],
-                transaction_type="BUY",
-                quantity=qty,
-                product=product,
-                reason=f"Breakout ({body:+.1f} pts)",
-            )
-        except Exception:
-            self._open_option_token = None
+            product = str(self.params.get("product", "MIS")).upper()
+            lot_size = int(contract.get("lot_size") or 65)
+            qty = lot_size * max(1, int(self.params.get("lots", 1)))
+            opt_token = int(contract["instrument_token"])
+
+            self._order_in_flight = True
+            self._open_option_token = opt_token
             strategy_engine.refresh_subscriptions()
-            raise
 
-        fill_px = float(res.get("average_price") or 0.0)
-        if fill_px <= 0:
-            opt_tick = market_data.get_tick(opt_token)
-            fill_px = float(opt_tick["ltp"]) if opt_tick else 0.0
+            try:
+                res = self.submit_signal(
+                    exchange="NFO",
+                    tradingsymbol=contract["tradingsymbol"],
+                    transaction_type="BUY",
+                    quantity=qty,
+                    product=product,
+                    reason=f"Breakout ({body:+.1f} pts)",
+                )
+            except Exception:
+                self._open_option_token = None
+                strategy_engine.refresh_subscriptions()
+                raise
+            finally:
+                self._order_in_flight = False
 
-        self._open_option_symbol = contract["tradingsymbol"]
-        self._open_option_token = opt_token
-        self._open_entry_price = fill_px
-        self._open_qty = qty
-        self._candles_held = 0
+            fill_px = float(res.get("average_price") or 0.0)
+            if fill_px <= 0:
+                opt_tick = market_data.get_tick(opt_token)
+                fill_px = float(opt_tick["ltp"]) if opt_tick else 0.0
 
+            self._open_option_symbol = contract["tradingsymbol"]
+            self._open_option_token = opt_token
+            self._open_entry_price = fill_px
+            self._open_qty = qty
+            self._candles_held = 0
 
 
 # ---------------------------------------------------------------------------
@@ -502,7 +520,7 @@ class NiftyCandleMomentumOptions(BaseStrategy):
 # ---------------------------------------------------------------------------
 class StrategyEngine:
     def __init__(self):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._strategies: dict[str, BaseStrategy] = {}
         self._sub_map: dict[int, set[str]] = {}
 
@@ -538,21 +556,21 @@ class StrategyEngine:
 
                     saved_status = str(row["status"] or "STOPPED").upper()
                     if saved_status == "RUNNING":
-                        if not get_risk_limits().get("kill_switch_active"):
+                        active_mode = get_trading_mode()
+                        if not get_risk_limits(mode=active_mode).get("kill_switch_active"):
                             try:
-                                strat.mode = get_trading_mode()
+                                strat.mode = active_mode
                                 self._activate_strategy_unlocked(strat)
                             except Exception as exc:
                                 strat.status = "ERROR"
                                 strat.last_error = str(exc)
                         else:
                             strat.status = "PAUSED"
-                            strat.mode = get_trading_mode()
+                            strat.mode = active_mode
                     elif saved_status in ("PAUSED", "ERROR"):
                         strat.status = saved_status
                         strat.mode = get_trading_mode() if saved_status == "PAUSED" else None
                         strat.last_error = row["last_error"]
-
 
         market_data.add_tick_listener(self.on_ticks)
 
@@ -590,14 +608,13 @@ class StrategyEngine:
         if tokens:
             market_data.subscribe(tokens)
 
-
     def _activate_strategy_unlocked(self, strat: BaseStrategy) -> None:
         current_mode = get_trading_mode()
         if strat.status == "PAUSED" and strat.mode and strat.mode != current_mode:
             raise ValueError(
                 f"Strategy is paused in {strat.mode} mode. Click Stop first to start fresh in {current_mode} mode."
             )
-        if get_risk_limits().get("kill_switch_active"):
+        if get_risk_limits(mode=current_mode).get("kill_switch_active"):
             raise ValueError("Cannot start strategy while Kill Switch is ACTIVE.")
 
         if strat.status != "PAUSED" or not strat.mode:
@@ -741,6 +758,7 @@ class StrategyEngine:
                         f"Strategy {sid} halted due to runtime error: {exc}",
                         severity="ERROR",
                     )
+
     def _compute_strategy_pnl(self, strategy_id: str, mode: str) -> dict:
         with db_session() as conn:
             rows = conn.execute(
@@ -791,8 +809,6 @@ class StrategyEngine:
             "last_signal_at": strat.last_signal_at,
             "pnl": self._compute_strategy_pnl(strat.strategy_id, pnl_mode),
         }
-
-
 
     def list_strategies(self) -> list[dict]:
         return [self.get_strategy(sid) for sid in self._strategies]

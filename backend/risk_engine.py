@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pydantic import BaseModel
@@ -35,7 +37,6 @@ class RiskLimitsUpdate(BaseModel):
     flatten_options_on_kill_switch: bool | None = None
 
 
-
 def _resolve_mode(mode: str | None = None) -> str:
     if mode:
         return mode.strip().upper()
@@ -63,21 +64,31 @@ def get_risk_limits(mode: str | None = None) -> dict:
 
 def update_risk_limits(patch: dict, mode: str | None = None) -> dict:
     active_mode = _resolve_mode(mode)
-    current = get_risk_limits(mode=active_mode)
-    for k, v in patch.items():
-        if v is not None and k in DEFAULT_RISK_LIMITS:
-            if k == "allowed_exchanges":
-                current[k] = [e.strip().upper() for e in v if e.strip()]
-            elif k == "symbol_allowlist":
-                current[k] = [s.strip().upper() for s in v if s.strip()]
-            else:
-                current[k] = v
-
-    prefix = "live" if active_mode == "LIVE" else "paper"
-    current["kill_switch_active"] = bool(current.get(f"{prefix}_kill_switch_active", False))
-    current["kill_switch_reason"] = str(current.get(f"{prefix}_kill_switch_reason", ""))
-
     with db_session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT value FROM system_state WHERE key = 'risk_limits'"
+        ).fetchone()
+        current = dict(DEFAULT_RISK_LIMITS)
+        if row:
+            try:
+                current.update(json.loads(row["value"]))
+            except Exception:
+                pass
+
+        for k, v in patch.items():
+            if v is not None and k in DEFAULT_RISK_LIMITS:
+                if k == "allowed_exchanges":
+                    current[k] = [e.strip().upper() for e in v if e.strip()]
+                elif k == "symbol_allowlist":
+                    current[k] = [s.strip().upper() for s in v if s.strip()]
+                else:
+                    current[k] = v
+
+        prefix = "live" if active_mode == "LIVE" else "paper"
+        current["kill_switch_active"] = bool(current.get(f"{prefix}_kill_switch_active", False))
+        current["kill_switch_reason"] = str(current.get(f"{prefix}_kill_switch_reason", ""))
+
         conn.execute(
             """
             INSERT INTO system_state (key, value, updated_at)
@@ -107,6 +118,7 @@ def _ensure_ist_daily_rollover(mode: str) -> None:
     state_key = f"pnl_ist_date_{clean_mode}"
 
     with db_session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT value FROM system_state WHERE key = ?",
             (state_key,),
@@ -150,8 +162,6 @@ def _ensure_ist_daily_rollover(mode: str) -> None:
         )
 
 
-
-
 def compute_daily_pnl(mode: str) -> dict:
     """Computes realized + live unrealized P&L for the current IST day."""
     clean_mode = mode.strip().upper()
@@ -173,7 +183,6 @@ def compute_daily_pnl(mode: str) -> dict:
             """,
             (clean_mode,),
         ).fetchall()
-
 
     realized_total = 0.0
     unrealized_total = 0.0
@@ -214,13 +223,23 @@ def reset_kill_switch(mode: str | None = None) -> dict:
     return updated
 
 
+def _delayed_post_kill_switch_reconcile(delay_seconds: float = 2.5) -> None:
+    """Runs a post-kill-switch broker reconciliation after 2.5s to catch any race fills."""
+    try:
+        time.sleep(delay_seconds)
+        from reconciler import reconcile_broker_state
+        reconcile_broker_state(force_audit_log=True)
+    except Exception:
+        pass
+
 
 def trigger_kill_switch(reason: str = "Manual emergency kill switch triggered", flatten: bool = True) -> dict:
     """
-    Halts all trading immediately, cancels open LIVE orders, and optionally
-    flattens all open positions in the active trading mode.
+    Halts all trading immediately, cancels open LIVE orders, reconciles broker
+    positions, and optionally flattens all open positions in the active mode.
     """
     from oms import OrderRequest, place_order
+    from reconciler import reconcile_broker_state
 
     mode = _resolve_mode()
     prefix = "live" if mode == "LIVE" else "paper"
@@ -256,17 +275,20 @@ def trigger_kill_switch(reason: str = "Manual emergency kill switch triggered", 
             "status": "halted",
             "mode": mode,
             "reason": reason,
+            "paused_strategies": paused_strategies,
             "cancelled_orders": cancelled_orders,
             "flattened_positions": flattened_positions,
             "errors": errors,
         }
 
-    # 1. Cancel open broker orders in LIVE mode
+    open_positions: list[dict] = []
+
     if mode == "LIVE":
+        # 1. Cancel open broker orders first and record only confirmed cancellations
         try:
             kite = get_kite_client()
             for bo in kite.orders():
-                if str(bo.get("status", "")).upper() in ("OPEN", "TRIGGER PENDING"):
+                if str(bo.get("status", "")).upper() in ("OPEN", "TRIGGER PENDING", "VALIDATION PENDING"):
                     oid = str(bo["order_id"])
                     try:
                         kite.cancel_order(variety=bo.get("variety", kite.VARIETY_REGULAR), order_id=oid)
@@ -276,26 +298,84 @@ def trigger_kill_switch(reason: str = "Manual emergency kill switch triggered", 
         except Exception as exc:
             errors.append(f"Broker open order fetch failed: {exc}")
 
-    # 2. Mark local OPEN/PENDING orders as CANCELLED
-    with db_session() as conn:
-        conn.execute(
-            """
-            UPDATE orders
-            SET status = 'CANCELLED', status_message = 'Cancelled by Kill Switch', updated_at = ?
-            WHERE mode = ? AND status IN ('PENDING', 'OPEN', 'TRIGGER PENDING')
-            """,
-            (utc_now(), mode),
-        )
-        open_positions = conn.execute(
-            "SELECT * FROM positions WHERE mode = ? AND net_qty != 0",
-            (mode,),
-        ).fetchall()
+        # 2. Mark ONLY confirmed-cancelled broker orders as CANCELLED locally;
+        # leave unconfirmed/in-flight orders untouched so late fills still reconcile.
+        if cancelled_orders:
+            with db_session() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                placeholders = ",".join("?" for _ in cancelled_orders)
+                conn.execute(
+                    f"""
+                    UPDATE orders
+                    SET status = 'CANCELLED', status_message = 'Cancelled by Kill Switch', updated_at = ?
+                    WHERE mode = 'LIVE'
+                      AND broker_order_id IN ({placeholders})
+                      AND status IN ('PENDING', 'OPEN', 'TRIGGER PENDING', 'VALIDATION PENDING')
+                    """,
+                    [utc_now(), *cancelled_orders],
+                )
+
+        # 3. Reconcile broker orders/positions so any race fills are synced to local DB
+        try:
+            reconcile_broker_state(force_audit_log=False)
+        except Exception as exc:
+            errors.append(f"Pre-flatten reconcile failed: {exc}")
+
+        # 4. Query live broker net positions directly so nothing is missed
+        try:
+            kite = get_kite_client()
+            for bp in kite.positions().get("net", []):
+                qty = int(bp.get("quantity") or 0)
+                if qty != 0:
+                    open_positions.append(
+                        {
+                            "exchange": bp["exchange"],
+                            "tradingsymbol": bp["tradingsymbol"],
+                            "product": bp["product"],
+                            "net_qty": qty,
+                        }
+                    )
+        except Exception as exc:
+            errors.append(f"Broker position fetch failed (falling back to local DB): {exc}")
+            with db_session() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT exchange, tradingsymbol, product, SUM(net_qty) AS net_qty
+                    FROM positions
+                    WHERE mode = 'LIVE'
+                    GROUP BY exchange, tradingsymbol, product
+                    HAVING SUM(net_qty) != 0
+                    """
+                ).fetchall()
+                open_positions = [dict(r) for r in rows]
+    else:
+        # PAPER mode: cancel local pending orders and read consolidated PAPER positions
+        with db_session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                UPDATE orders
+                SET status = 'CANCELLED', status_message = 'Cancelled by Kill Switch', updated_at = ?
+                WHERE mode = 'PAPER' AND status IN ('PENDING', 'OPEN', 'TRIGGER PENDING', 'VALIDATION PENDING')
+                """,
+                (utc_now(),),
+            )
+            rows = conn.execute(
+                """
+                SELECT exchange, tradingsymbol, product, SUM(net_qty) AS net_qty
+                FROM positions
+                WHERE mode = 'PAPER'
+                GROUP BY exchange, tradingsymbol, product
+                HAVING SUM(net_qty) != 0
+                """
+            ).fetchall()
+            open_positions = [dict(r) for r in rows]
 
     limits = get_risk_limits(mode=mode)
     flatten_options = bool(limits.get("flatten_options_on_kill_switch", False))
     skipped_options = []
 
-    # 3. Flatten every open position via bypass_risk=True
+    # 5. Flatten every open position via bypass_risk=True
     for pos in open_positions:
         net_qty = int(pos["net_qty"])
         if net_qty == 0:
@@ -343,10 +423,19 @@ def trigger_kill_switch(reason: str = "Manual emergency kill switch triggered", 
             severity="WARN",
         )
 
+    if mode == "LIVE":
+        threading.Thread(
+            target=_delayed_post_kill_switch_reconcile,
+            args=(2.5,),
+            daemon=True,
+            name="kill-switch-reconcile",
+        ).start()
+
     return {
         "status": "halted_and_flattened",
         "mode": mode,
         "reason": reason,
+        "paused_strategies": paused_strategies,
         "cancelled_orders": cancelled_orders,
         "flattened_positions": flattened_positions,
         "skipped_options": skipped_options,
@@ -363,7 +452,8 @@ def check_daily_loss_guardrail(flatten: bool = True) -> dict | None:
     """
     from oms import get_trading_mode
 
-    limits = get_risk_limits()
+    mode = get_trading_mode()
+    limits = get_risk_limits(mode=mode)
     if limits.get("kill_switch_active"):
         return None
 
@@ -371,7 +461,6 @@ def check_daily_loss_guardrail(flatten: bool = True) -> dict | None:
     if max_loss <= 0:
         return None
 
-    mode = get_trading_mode()
     pnl_stats = compute_daily_pnl(mode)
 
     if pnl_stats["total_pnl"] <= -abs(max_loss):
@@ -382,6 +471,7 @@ def check_daily_loss_guardrail(flatten: bool = True) -> dict | None:
         return trigger_kill_switch(reason=reason, flatten=flatten)
 
     return None
+
 
 def validate_order_risk(
     *,
@@ -427,7 +517,6 @@ def validate_order_risk(
         strategy_engine.pause_all(reason=reason)
         raise ValueError(f"Risk Blocked: {reason}")
 
-
     # Exchange & Symbol allowlists
     allowed_exchanges = limits.get("allowed_exchanges") or []
     if allowed_exchanges and exchange not in allowed_exchanges:
@@ -442,15 +531,15 @@ def validate_order_risk(
     if max_qty > 0 and quantity > max_qty:
         raise ValueError(f"Risk Blocked: Order quantity {quantity} exceeds max limit {max_qty}.")
 
-    # Determine if this order reduces an existing open position
+    # Determine if this order reduces an existing open position (aggregated across any legacy rows)
     signed_qty = quantity if transaction_type == "BUY" else -quantity
     with db_session() as conn:
         existing_pos = conn.execute(
             """
-            SELECT net_qty FROM positions
+            SELECT COALESCE(SUM(net_qty), 0) AS net_qty FROM positions
             WHERE mode = ? AND exchange = ? AND tradingsymbol = ? AND product = ?
             """,
-            (mode, exchange, tradingsymbol, product),
+            (active_mode, exchange, tradingsymbol, product),
         ).fetchone()
 
     current_qty = int(existing_pos["net_qty"]) if existing_pos else 0
@@ -467,7 +556,7 @@ def validate_order_risk(
     max_pos = int(limits.get("max_open_positions", 10))
     if current_qty == 0 and max_pos > 0 and pnl_stats["open_positions"] >= max_pos:
         raise ValueError(
-            f"Risk Blocked: Max open positions ({max_pos}) reached in {mode} mode."
+            f"Risk Blocked: Max open positions ({max_pos}) reached in {active_mode} mode."
         )
 
     # Max notional order value check

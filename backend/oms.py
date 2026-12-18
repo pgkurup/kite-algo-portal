@@ -1,4 +1,9 @@
+import threading
+import time
 import uuid
+from collections import defaultdict
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 from config import DEFAULT_TRADING_MODE
 from database import db_session, log_audit_event, utc_now
@@ -6,8 +11,31 @@ from auth_service import get_kite_client
 from instrument_master import lookup_instrument
 from market_data import market_data
 from risk_engine import validate_order_risk
-from risk_engine import validate_order_risk
 from alert_service import alert_service
+
+IST = ZoneInfo("Asia/Kolkata")
+
+_unmatched_postbacks_lock = threading.Lock()
+_unmatched_postbacks: dict[str, list[tuple[float, dict]]] = {}
+
+
+def _buffer_unmatched_postback(broker_id: str, data: dict) -> None:
+    now = time.monotonic()
+    with _unmatched_postbacks_lock:
+        for k in list(_unmatched_postbacks.keys()):
+            _unmatched_postbacks[k] = [
+                (ts, d) for ts, d in _unmatched_postbacks[k] if now - ts < 30.0
+            ]
+            if not _unmatched_postbacks[k]:
+                del _unmatched_postbacks[k]
+        _unmatched_postbacks.setdefault(broker_id, []).append((now, data))
+
+
+def _drain_buffered_postbacks(broker_id: str) -> list[dict]:
+    with _unmatched_postbacks_lock:
+        items = _unmatched_postbacks.pop(broker_id, [])
+    return [d for _, d in items]
+
 
 class OrderRequest(BaseModel):
     client_order_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
@@ -136,7 +164,6 @@ def _apply_fill_to_position(
     )
 
 
-
 def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
     """Idempotently validates, persists, and routes an order in PAPER or LIVE mode."""
     with db_session() as conn:
@@ -187,7 +214,7 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
 
     market_data.subscribe([token])
     now = utc_now()
-
+    kite_tag = req.client_order_id.replace("-", "")[:20]
 
     with db_session() as conn:
         conn.execute(
@@ -195,8 +222,8 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
             INSERT INTO orders (
                 client_order_id, strategy_id, mode, exchange, tradingsymbol,
                 instrument_token, transaction_type, order_type, product,
-                quantity, price, trigger_price, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+                quantity, price, trigger_price, status, status_message, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
             """,
             (
                 req.client_order_id,
@@ -211,6 +238,7 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
                 req.quantity,
                 req.price,
                 req.trigger_price,
+                f"tag:{kite_tag}" if mode == "LIVE" else "",
                 now,
                 now,
             ),
@@ -277,7 +305,6 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
         )
         return dict(row)
 
-
     # LIVE execution via Kite Connect
     try:
         kite = get_kite_client()
@@ -291,21 +318,28 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
             "order_type": order_type,
             "price": req.price if order_type in ("LIMIT", "SL") else None,
             "trigger_price": req.trigger_price if order_type in ("SL", "SL-M") else None,
-            "tag": req.strategy_id[:20],
+            "tag": kite_tag,
         }
         if order_type in ("MARKET", "SL-M"):
             order_kwargs["market_protection"] = -1
 
-        broker_order_id = kite.place_order(**order_kwargs)
+        broker_order_id = str(kite.place_order(**order_kwargs))
         with db_session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 UPDATE orders
-                SET broker_order_id = ?, status = 'OPEN', updated_at = ?
-                WHERE client_order_id = ?
+                SET broker_order_id = ?, status = 'OPEN', status_message = ?, updated_at = ?
+                WHERE client_order_id = ? AND status = 'PENDING'
                 """,
-                (str(broker_order_id), utc_now(), req.client_order_id),
+                (broker_order_id, f"tag:{kite_tag}", utc_now(), req.client_order_id),
             )
+
+        # Replay any WebSocket postbacks that arrived BEFORE place_order() finished committing broker_order_id
+        for buffered_event in _drain_buffered_postbacks(broker_order_id):
+            handle_broker_order_update(buffered_event)
+
+        with db_session() as conn:
             row = conn.execute(
                 "SELECT * FROM orders WHERE client_order_id = ?", (req.client_order_id,)
             ).fetchone()
@@ -328,24 +362,35 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
         )
         return dict(row)
     except Exception as exc:
+        err_str = str(exc)
+        is_network_ambiguous = (
+            isinstance(exc, (TimeoutError, ConnectionError, OSError))
+            or "timed out" in err_str.lower()
+            or "timeout" in err_str.lower()
+            or "connection" in err_str.lower()
+        )
+        fail_status = "PENDING" if is_network_ambiguous else "REJECTED"
         with db_session() as conn:
             conn.execute(
                 """
                 UPDATE orders
-                SET status = 'REJECTED', status_message = ?, updated_at = ?
-                WHERE client_order_id = ?
+                SET status = ?, status_message = ?, updated_at = ?
+                WHERE client_order_id = ? AND status = 'PENDING'
                 """,
-                (str(exc), utc_now(), req.client_order_id),
+                (fail_status, f"tag:{kite_tag} | {err_str}", utc_now(), req.client_order_id),
             )
-        log_audit_event("ORDER_REJECTED", f"LIVE order failed: {exc}", severity="ERROR")
+        log_audit_event(
+            "ORDER_SUBMIT_UNCERTAIN" if is_network_ambiguous else "ORDER_REJECTED",
+            f"LIVE order {'timeout/uncertain' if is_network_ambiguous else 'failed'}: {exc}",
+            severity="ERROR",
+        )
         alert_service.notify_async(
             event_type="ORDER_EXECUTED",
-            title=f"[LIVE] {tx_type} {symbol} FAILED",
+            title=f"[LIVE] {tx_type} {symbol} {'UNCERTAIN' if is_network_ambiguous else 'FAILED'}",
             message=f"Strategy: {req.strategy_id}\nReason: {exc}",
             severity="ERROR",
         )
         raise
-
 
 
 def handle_broker_order_update(data: dict):
@@ -365,6 +410,8 @@ def handle_broker_order_update(data: dict):
             "SELECT * FROM orders WHERE broker_order_id = ?", (broker_id,)
         ).fetchone()
         if not row:
+            # REST place_order() may not have written broker_order_id yet; buffer for replay
+            _buffer_unmatched_postback(broker_id, data)
             return
 
         prev_filled = int(row["filled_qty"])
@@ -373,6 +420,9 @@ def handle_broker_order_update(data: dict):
             return
 
         delta_filled = filled_qty - prev_filled
+        # Prevent non-terminal OPEN status from overwriting an already-COMPLETE order when filled_qty is equal
+        if filled_qty == prev_filled and row["status"] in ("COMPLETE", "REJECTED", "CANCELLED"):
+            return
 
         cur = conn.execute(
             """
@@ -430,12 +480,6 @@ def list_orders(mode: str | None = None, limit: int = 50) -> list[dict]:
             (active_mode, limit),
         ).fetchall()
     return [dict(r) for r in rows]
-
-
-from datetime import datetime
-from zoneinfo import ZoneInfo
-
-IST = ZoneInfo("Asia/Kolkata")
 
 
 def _is_today_ist(ts_str: str | None, today_ist) -> bool:
@@ -502,8 +546,6 @@ def list_positions(mode: str | None = None, include_closed: bool = True) -> list
         item["total_pnl"] = round(float(item["realized_pnl"] or 0.0) + unrealized, 2)
         enriched.append(item)
     return enriched
-
-from collections import defaultdict
 
 
 def get_daily_pnl_history(mode: str | None = None, days: int = 30) -> list[dict]:
@@ -632,6 +674,3 @@ def get_daily_pnl_history(mode: str | None = None, days: int = 30) -> list[dict]
             }
         )
     return result
-
-
-

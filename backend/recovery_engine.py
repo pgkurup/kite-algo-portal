@@ -9,13 +9,13 @@ from risk_engine import get_risk_limits
 from alert_service import alert_service
 
 
-
 class RecoveryEngine:
     """
     Phase 4A: Crash Recovery & State Reconciliation Engine.
     - Detects unclean container/process restarts from audit_events.
-    - Cleans up orphaned PENDING orders and verifies local SQLite ledger integrity.
-    - Reconciles LIVE broker orders/positions and halts strategies if critical drift exists.
+    - Reconciles LIVE broker orders/positions FIRST so timed-out orders are recovered by tag.
+    - Cleans up truly orphaned PENDING orders and verifies local SQLite ledger integrity.
+    - Halts automated strategies if critical LIVE drift exists.
     - Persists structured recovery snapshots in recovery_logs.
     """
 
@@ -40,35 +40,60 @@ class RecoveryEngine:
             return False
         return row["event_type"] == "SYSTEM_STARTUP"
 
-    def _cleanup_stale_orders(self, max_age_minutes: int = 15) -> int:
+    def _cleanup_stale_orders(self, max_age_minutes: int = 15, broker_reachable: bool = False) -> int:
         """
         Marks any stuck PENDING orders older than max_age_minutes as REJECTED/EXPIRED
         so crashed pre-submission rows never block idempotency or dashboards.
+        In LIVE mode, only cleans up PENDING orders if broker reconciliation succeeded
+        (meaning the order was confirmed absent from the broker orderbook).
         """
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=max_age_minutes)).isoformat()
         with db_session() as conn:
-            stale = conn.execute(
-                """
-                SELECT client_order_id, mode, tradingsymbol FROM orders
-                WHERE status = 'PENDING' AND created_at < ?
-                """,
-                (cutoff,),
-            ).fetchall()
-
-            if not stale:
-                return 0
-
-            conn.execute(
-                """
-                UPDATE orders
-                SET status = 'REJECTED',
-                    status_message = 'Cleaned up stale PENDING order during crash recovery',
-                    updated_at = ?
-                WHERE status = 'PENDING' AND created_at < ?
-                """,
-                (utc_now(), cutoff),
-            )
-            return len(stale)
+            conn.execute("BEGIN IMMEDIATE")
+            if broker_reachable:
+                stale = conn.execute(
+                    """
+                    SELECT client_order_id FROM orders
+                    WHERE status = 'PENDING' AND created_at < ?
+                    """,
+                    (cutoff,),
+                ).fetchall()
+                if not stale:
+                    return 0
+                conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'REJECTED',
+                        status_message = 'Cleaned up stale PENDING order during crash recovery',
+                        updated_at = ?
+                    WHERE status = 'PENDING' AND created_at < ?
+                    """,
+                    (utc_now(), cutoff),
+                )
+                return len(stale)
+            else:
+                # If broker could not be reached, only clean up PAPER orders so LIVE
+                # tag-recovery can still reconcile when the session reconnects.
+                stale = conn.execute(
+                    """
+                    SELECT client_order_id FROM orders
+                    WHERE mode = 'PAPER' AND status = 'PENDING' AND created_at < ?
+                    """,
+                    (cutoff,),
+                ).fetchall()
+                if not stale:
+                    return 0
+                conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'REJECTED',
+                        status_message = 'Cleaned up stale PAPER PENDING order during crash recovery',
+                        updated_at = ?
+                    WHERE mode = 'PAPER' AND status = 'PENDING' AND created_at < ?
+                    """,
+                    (utc_now(), cutoff),
+                )
+                return len(stale)
 
     def _verify_paper_ledger(self) -> list[dict]:
         """
@@ -129,18 +154,20 @@ class RecoveryEngine:
         with self._lock:
             unclean = self._detect_unclean_shutdown() if trigger_type == "BOOT" else False
             mode = get_trading_mode()
-            stale_cleaned = self._cleanup_stale_orders()
 
-            paper_drifts = self._verify_paper_ledger()
-            broker_sync = {"status": "skipped", "drifts": []}
+            broker_sync = {"status": "skipped", "position_mismatches": []}
             live_drifts = []
+            broker_reachable = False
 
+            # 1. Reconcile with Zerodha FIRST so timed-out LIVE PENDING orders are
+            # matched by tag and filled before any stale order cleanup runs.
             try:
-                res = reconcile_broker_state()
+                res = reconcile_broker_state(force_audit_log=True)
                 broker_sync = res or {"status": "ok"}
-                # Extract any position mismatches reported by reconciler.py
+                broker_reachable = True
                 raw_drifts = (
-                    broker_sync.get("position_drifts")
+                    broker_sync.get("position_mismatches")
+                    or broker_sync.get("position_drifts")
                     or broker_sync.get("mismatches")
                     or broker_sync.get("drifts")
                     or []
@@ -149,6 +176,12 @@ class RecoveryEngine:
                     live_drifts = raw_drifts
             except Exception as exc:
                 broker_sync = {"status": "unavailable", "reason": str(exc)}
+
+            # 2. Clean up truly orphaned PENDING orders after broker check
+            stale_cleaned = self._cleanup_stale_orders(broker_reachable=broker_reachable)
+
+            # 3. Verify local PAPER ledger
+            paper_drifts = self._verify_paper_ledger()
 
             total_drifts = len(paper_drifts) + len(live_drifts)
             halted_strategies: list[str] = []
@@ -184,7 +217,7 @@ class RecoveryEngine:
                 "live_drifts": live_drifts,
                 "broker_sync": broker_sync,
                 "halted_strategies": halted_strategies,
-                "kill_switch_active": bool(get_risk_limits().get("kill_switch_active")),
+                "kill_switch_active": bool(get_risk_limits(mode=mode).get("kill_switch_active")),
             }
 
             now = utc_now()

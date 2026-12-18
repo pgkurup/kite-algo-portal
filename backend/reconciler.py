@@ -37,6 +37,7 @@ def reconcile_broker_state(force_audit_log: bool = True) -> dict:
     broker_orders = kite.orders()
     broker_net_positions = kite.positions().get("net", [])
     broker_order_map = {str(o["order_id"]): o for o in broker_orders}
+    broker_tag_map = {str(o.get("tag")): o for o in broker_orders if o.get("tag")}
 
     updated_orders = 0
     untracked_orders = 0
@@ -49,17 +50,34 @@ def reconcile_broker_state(force_audit_log: bool = True) -> dict:
         # wait cleanly instead of colliding mid-transaction
         conn.execute("BEGIN IMMEDIATE")
 
+        # Include PENDING orders even if broker_order_id is NULL (e.g. REST timeout after reaching broker)
+        # Also include REJECTED orders carrying a tag in case a timeout was previously misclassified
         local_orders = conn.execute(
             """
             SELECT * FROM orders
-            WHERE mode = 'LIVE' AND broker_order_id IS NOT NULL
-              AND status IN ('PENDING', 'OPEN', 'TRIGGER PENDING', 'VALIDATION PENDING')
+            WHERE mode = 'LIVE'
+              AND (
+                  status IN ('PENDING', 'OPEN', 'TRIGGER PENDING', 'VALIDATION PENDING')
+                  OR (status = 'REJECTED' AND broker_order_id IS NULL AND status_message LIKE 'tag:%')
+              )
             """
         ).fetchall()
 
         for row in local_orders:
-            b_id = str(row["broker_order_id"])
-            b_ord = broker_order_map.get(b_id)
+            b_id = str(row["broker_order_id"] or "")
+            b_ord = broker_order_map.get(b_id) if b_id else None
+
+            # Match timed-out or unlinked orders by their deterministic 20-char Kite tag
+            if not b_ord:
+                kite_tag = str(row["client_order_id"]).replace("-", "")[:20]
+                b_ord = broker_tag_map.get(kite_tag)
+                if b_ord:
+                    b_id = str(b_ord["order_id"])
+                    conn.execute(
+                        "UPDATE orders SET broker_order_id = ? WHERE client_order_id = ?",
+                        (b_id, row["client_order_id"]),
+                    )
+
             if not b_ord:
                 continue
 
@@ -71,6 +89,10 @@ def reconcile_broker_state(force_audit_log: bool = True) -> dict:
 
             # Ignore stale HTTP snapshots if WebSocket already recorded MORE fills
             if b_filled < prev_filled:
+                continue
+
+            # Never downgrade a terminal local status back to OPEN if filled_qty is unchanged
+            if b_filled == prev_filled and row["status"] in ("COMPLETE", "CANCELLED") and b_status != row["status"]:
                 continue
 
             delta_filled = b_filled - prev_filled
@@ -205,6 +227,7 @@ def import_broker_positions() -> dict:
     tokens_to_sub = []
 
     with db_session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         for bp in net_positions:
             exchange = bp.get("exchange", "")
             symbol = bp.get("tradingsymbol", "")
@@ -281,4 +304,3 @@ def import_broker_positions() -> dict:
         "imported_count": imported_count,
         "reconcile": reconcile_broker_state(),
     }
-
