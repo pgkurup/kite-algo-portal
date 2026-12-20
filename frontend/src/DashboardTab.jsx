@@ -5,6 +5,21 @@ const generateUUID = () =>
     ? crypto.randomUUID()
     : `ord-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
+const getIstStartOfDayMs = (daysAgo = 0) => {
+  const istNow = new Date(
+    new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })
+  );
+  istNow.setHours(0, 0, 0, 0);
+  return istNow.getTime() - daysAgo * 24 * 60 * 60 * 1000;
+};
+
+const toIstTimestampMs = (isoStr) => {
+  if (!isoStr) return 0;
+  return new Date(
+    new Date(isoStr).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })
+  ).getTime();
+};
+
 export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) {
   const wsUrl = apiBase.replace(/^http/, 'ws').replace(/\/api\/?$/, '') + '/ws/ticks';
 
@@ -16,6 +31,33 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
   const [reconcileResult, setReconcileResult] = useState(null);
   const [reconciling, setReconciling] = useState(false);
   const [showClosedPositions, setShowClosedPositions] = useState(false);
+  const [positionsView, setPositionsView] = useState('LIVE'); // 'LIVE' | 'HISTORY'
+  const [ordersRange, setOrdersRange] = useState('7D'); // 'TODAY' | '7D'
+  const [pnlHistory, setPnlHistory] = useState([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+
+  const fetchPnlHistory = useCallback(async () => {
+    setLoadingHistory(true);
+    try {
+      const modeParam = dashboard?.trading_mode ? `?mode=${dashboard.trading_mode}` : '';
+      const res = await fetch(`${apiBase}/pnl/history${modeParam}`);
+      if (res.ok) {
+        const data = await res.json();
+        setPnlHistory(data.history || []);
+      }
+    } catch {
+      // Ignore history fetch error
+    } finally {
+      setLoadingHistory(false);
+    }
+  }, [apiBase, dashboard?.trading_mode]);
+
+  useEffect(() => {
+    if (positionsView === 'HISTORY') {
+      fetchPnlHistory();
+    }
+  }, [positionsView, fetchPnlHistory]);
+
   // Quick Order Ticket state
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
@@ -56,7 +98,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
     let isMounted = true;
     let reconnectTimer = null;
     let pingTimer = null;
-
     const connectWs = () => {
       if (!isMounted) return;
       const ws = new WebSocket(wsUrl);
@@ -151,7 +192,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
     }
   };
 
-
   const handleModeToggle = async (targetMode) => {
     if (!dashboard || dashboard.trading_mode === targetMode) return;
     if (targetMode === 'LIVE') {
@@ -189,7 +229,7 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
     }
   };
 
-    const [importing, setImporting] = useState(false);
+  const [importing, setImporting] = useState(false);
 
   const handleImportPositions = async () => {
     setImporting(true);
@@ -255,7 +295,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
   if (loading && !dashboard) {
     return <div className="panel">Loading OMS & Live Market Dashboard...</div>;
   }
-
   if (error && !dashboard) {
     return (
       <div className="panel">
@@ -270,9 +309,12 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
   const isLive = dashboard?.trading_mode === 'LIVE';
   const margins = dashboard?.margins || {};
   const positions = dashboard?.positions || [];
-  const orders = dashboard?.orders || [];
+  const rawOrders = dashboard?.orders || [];
+  const ordersCutoffMs = getIstStartOfDayMs(ordersRange === 'TODAY' ? 0 : 6);
+  const orders = rawOrders.filter(
+    (ord) => ord.created_at && toIstTimestampMs(ord.created_at) >= ordersCutoffMs
+  );
   const auditEvents = dashboard?.audit_events || [];
-
   const indexTokens = [
     { token: '256265', label: 'NIFTY 50' },
     { token: '260105', label: 'NIFTY BANK' },
@@ -451,7 +493,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
           </div>
         </div>
       </div>
-
       {/* Main Workspace: Quick Order Ticket + Positions */}
       <div className="oms-workspace">
         <section className="panel">
@@ -522,7 +563,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
               );
             })()}
 
-
             <div className="oms-form-row">
               <div className="form-group">
                 <label>Side</label>
@@ -548,7 +588,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
                 </select>
               </div>
             </div>
-
             <div className="oms-form-row">
               <div className="form-group">
                 <label>Order Type</label>
@@ -572,7 +611,6 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
                 />
               </div>
             </div>
-
             {orderType === 'LIMIT' && (
               <div className="form-group">
                 <label>Limit Price (₹)</label>
@@ -612,93 +650,101 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
 
         <section className="panel">
           <div className="panel-header">
-            <h3>Positions ({dashboard.trading_mode})</h3>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <h3 style={{ margin: 0 }}>
+                {positionsView === 'LIVE'
+                  ? `Positions (${dashboard.trading_mode})`
+                  : `Daily P&L History (${dashboard.trading_mode})`}
+              </h3>
+              <div className="mode-switch" style={{ marginLeft: '0.5rem' }}>
+                <button
+                  type="button"
+                  className={positionsView === 'LIVE' ? 'active-paper' : ''}
+                  onClick={() => setPositionsView('LIVE')}
+                >
+                  Today
+                </button>
+                <button
+                  type="button"
+                  className={positionsView === 'HISTORY' ? 'active-paper' : ''}
+                  onClick={() => setPositionsView('HISTORY')}
+                >
+                  History
+                </button>
+              </div>
+            </div>
+
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '0.35rem',
-                  fontSize: '0.8rem',
-                  color: 'var(--text-secondary)',
-                  cursor: 'pointer',
-                }}
+              {positionsView === 'LIVE' && (
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                    fontSize: '0.8rem',
+                    color: 'var(--text-secondary)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={showClosedPositions}
+                    onChange={(e) => setShowClosedPositions(e.target.checked)}
+                  />
+                  Show closed (0 qty)
+                </label>
+              )}
+              <button
+                type="button"
+                className="btn-logout"
+                onClick={positionsView === 'LIVE' ? fetchDashboard : fetchPnlHistory}
               >
-                <input
-                  type="checkbox"
-                  checked={showClosedPositions}
-                  onChange={(e) => setShowClosedPositions(e.target.checked)}
-                />
-                Show closed (0 qty)
-              </label>
-              <button type="button" className="btn-logout" onClick={fetchDashboard}>
                 Refresh
               </button>
             </div>
           </div>
-          {(() => {
-            const visiblePositions = showClosedPositions
-              ? positions
-              : positions.filter((p) => Number(p.net_qty) !== 0);
 
-            if (visiblePositions.length === 0) {
-              return (
-                <p className="subtitle">
-                  No open {dashboard.trading_mode} positions.
-                </p>
-              );
-            }
-
-            return (
+          {positionsView === 'HISTORY' ? (
+            loadingHistory ? (
+              <p className="subtitle">Loading historical daily P&amp;L...</p>
+            ) : pnlHistory.length === 0 ? (
+              <p className="subtitle">
+                No completed {dashboard.trading_mode} trade history found.
+              </p>
+            ) : (
               <div className="table-wrapper">
                 <table className="signals-table">
                   <thead>
                     <tr>
-                      <th>Symbol</th>
-                      <th>Prod</th>
-                      <th className="num">Qty</th>
-                      <th className="num">Avg</th>
-                      <th className="num">LTP</th>
-                      <th className="num">Total P&amp;L</th>
+                      <th style={{ whiteSpace: 'nowrap' }}>Date (IST)</th>
+                      <th className="num">Trades</th>
+                      <th className="num" style={{ whiteSpace: 'nowrap' }}>W / L</th>
+                      <th>Contracts</th>
+                      <th className="num" style={{ whiteSpace: 'nowrap' }}>Realized P&amp;L</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {visiblePositions.map((pos) => {
-                      const liveTick = ticks[String(pos.instrument_token)];
-                      const ltp = liveTick ? Number(liveTick.ltp) : Number(pos.ltp);
-                      const unrealized =
-                        pos.net_qty !== 0
-                          ? (ltp - Number(pos.avg_price)) * Number(pos.net_qty)
-                          : 0;
-                      const totalPnl = Number(pos.realized_pnl) + unrealized;
-
+                    {pnlHistory.map((day) => {
+                      const pnl = Number(day.realized_pnl || 0);
                       return (
-                        <tr key={pos.id}>
-                          <td className="ticker-cell">
-                            {pos.tradingsymbol}{' '}
-                            <span className="sub-tag">{pos.exchange}</span>
+                        <tr key={day.date_ist}>
+                          <td className="ticker-cell" style={{ whiteSpace: 'nowrap' }}>
+                            {day.date_ist}
                           </td>
-                          <td>{pos.product}</td>
-                          <td
-                            className={`num ${
-                              pos.net_qty > 0
-                                ? 'pos-text'
-                                : pos.net_qty < 0
-                                ? 'neg-text'
-                                : ''
-                            }`}
-                          >
-                            {pos.net_qty}
+                          <td className="num">{day.trades_count}</td>
+                          <td className="num" style={{ whiteSpace: 'nowrap' }}>
+                            <span className="pos-text">{day.winning_exits}</span> /{' '}
+                            <span className="neg-text">{day.losing_exits}</span>
                           </td>
-                          <td className="num">₹{Number(pos.avg_price).toFixed(2)}</td>
-                          <td className="num">₹{ltp.toFixed(2)}</td>
+                          <td style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                            {(day.symbols || []).join(', ')}
+                          </td>
                           <td
-                            className={`num ${
-                              totalPnl >= 0 ? 'pos-text' : 'neg-text'
-                            }`}
+                            className={`num ${pnl >= 0 ? 'pos-text' : 'neg-text'}`}
+                            style={{ whiteSpace: 'nowrap' }}
                           >
                             <strong>
-                              {totalPnl >= 0 ? '+' : ''}₹{totalPnl.toFixed(2)}
+                              {pnl >= 0 ? '+' : ''}₹{pnl.toFixed(2)}
                             </strong>
                           </td>
                         </tr>
@@ -707,95 +753,188 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
                   </tbody>
                 </table>
               </div>
-            );
-          })()}
+            )
+          ) : (
+            (() => {
+              const visiblePositions = showClosedPositions
+                ? positions
+                : positions.filter((p) => Number(p.net_qty) !== 0);
+
+              if (visiblePositions.length === 0) {
+                return (
+                  <p className="subtitle">
+                    No open {dashboard.trading_mode} positions.
+                  </p>
+                );
+              }
+
+              return (
+                <div className="table-wrapper">
+                  <table className="signals-table">
+                    <thead>
+                      <tr>
+                        <th>Symbol</th>
+                        <th>Prod</th>
+                        <th className="num">Qty</th>
+                        <th className="num">Avg</th>
+                        <th className="num">LTP</th>
+                        <th className="num">Total P&amp;L</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visiblePositions.map((pos) => {
+                        const liveTick = ticks[String(pos.instrument_token)];
+                        const ltp = liveTick ? Number(liveTick.ltp) : Number(pos.ltp);
+                        const unrealized =
+                          pos.net_qty !== 0
+                            ? (ltp - Number(pos.avg_price)) * Number(pos.net_qty)
+                            : 0;
+                        const totalPnl = Number(pos.realized_pnl) + unrealized;
+                        return (
+                          <tr key={pos.id}>
+                            <td className="ticker-cell">
+                              {pos.tradingsymbol}{' '}
+                              <span className="sub-tag">{pos.exchange}</span>
+                            </td>
+                            <td>{pos.product}</td>
+                            <td
+                              className={`num ${
+                                pos.net_qty > 0
+                                  ? 'pos-text'
+                                  : pos.net_qty < 0
+                                  ? 'neg-text'
+                                  : ''
+                              }`}
+                            >
+                              {pos.net_qty}
+                            </td>
+                            <td className="num">₹{Number(pos.avg_price).toFixed(2)}</td>
+                            <td className="num">₹{ltp.toFixed(2)}</td>
+                            <td
+                              className={`num ${
+                                totalPnl >= 0 ? 'pos-text' : 'neg-text'
+                              }`}
+                            >
+                              <strong>
+                                {totalPnl >= 0 ? '+' : ''}₹{totalPnl.toFixed(2)}
+                              </strong>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()
+          )}
         </section>
       </div>
 
-      {/* Bottom Grid: Recent Orders & Audit Log */}
-      <div className="oms-workspace">
-        <section className="panel">
-          <h3 style={{ marginBottom: '0.9rem' }}>
-            Recent Orders ({dashboard.trading_mode})
-          </h3>
-          {orders.length === 0 ? (
-            <p className="subtitle">
-              No orders placed in {dashboard.trading_mode} mode.
-            </p>
-          ) : (
-            <div className="table-wrapper orders-scroll" >
-              <table className="signals-table">
-                <thead>
-                  <tr>
-                    <th>Time</th>
-                    <th>Symbol</th>
-                    <th>Side</th>
-                    <th className="num">Qty</th>
-                    <th className="num">Fill</th>
-                    <th>Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {orders.map((ord) => (
-                    <tr key={ord.client_order_id}>
-                      <td style={{ color: 'var(--text-secondary)', fontSize: '0.8rem', whiteSpace: 'nowrap' }}>
-                        {ord.created_at
-                          ? new Date(ord.created_at).toLocaleTimeString([], {
+      {/* Bottom Section: Recent Orders */}
+      <section className="panel" style={{ marginTop: '1rem' }}>
+        <div className="panel-header" style={{ marginBottom: '0.9rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <h3 style={{ margin: 0 }}>
+              Recent Orders ({dashboard.trading_mode}) [{orders.length}]
+            </h3>
+            <div className="mode-switch" style={{ marginLeft: '0.5rem' }}>
+              <button
+                type="button"
+                className={ordersRange === 'TODAY' ? 'active-paper' : ''}
+                onClick={() => setOrdersRange('TODAY')}
+              >
+                Today
+              </button>
+              <button
+                type="button"
+                className={ordersRange === '7D' ? 'active-paper' : ''}
+                onClick={() => setOrdersRange('7D')}
+              >
+                7 Days
+              </button>
+            </div>
+          </div>
+        </div>
+        {orders.length === 0 ? (
+          <p className="subtitle">
+            No orders placed in {dashboard.trading_mode} mode{' '}
+            {ordersRange === 'TODAY' ? 'today' : 'in the last 7 days'}.
+          </p>
+        ) : (
+          <div
+            className="table-wrapper orders-scroll"
+            style={{ maxHeight: '420px', overflowY: 'auto' }}
+          >
+            <table className="signals-table">
+              <thead>
+                <tr>
+                  <th>{ordersRange === 'TODAY' ? 'Time (IST)' : 'Date & Time (IST)'}</th>
+                  <th>Symbol</th>
+                  <th>Side</th>
+                  <th className="num">Qty</th>
+                  <th className="num">Fill</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {orders.map((ord) => (
+                  <tr key={ord.client_order_id}>
+                    <td
+                      style={{
+                        color: 'var(--text-secondary)',
+                        fontSize: '0.8rem',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {ord.created_at
+                        ? ordersRange === 'TODAY'
+                          ? new Date(ord.created_at).toLocaleTimeString('en-IN', {
+                              timeZone: 'Asia/Kolkata',
                               hour: '2-digit',
                               minute: '2-digit',
                               second: '2-digit',
                             })
-                          : '—'}
-                      </td>
-                      <td className="ticker-cell">{ord.tradingsymbol}</td>
-                      <td
-                        className={
-                          ord.transaction_type === 'BUY' ? 'pos-text' : 'neg-text'
-                        }
+                          : new Date(ord.created_at).toLocaleString('en-IN', {
+                              timeZone: 'Asia/Kolkata',
+                              day: '2-digit',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit',
+                            })
+                        : '—'}
+                    </td>
+                    <td className="ticker-cell">{ord.tradingsymbol}</td>
+                    <td
+                      className={
+                        ord.transaction_type === 'BUY' ? 'pos-text' : 'neg-text'
+                      }
+                    >
+                      {ord.transaction_type}
+                    </td>
+                    <td className="num">
+                      {ord.filled_qty}/{ord.quantity}
+                    </td>
+                    <td className="num">
+                      {ord.average_price > 0
+                        ? `₹${Number(ord.average_price).toFixed(2)}`
+                        : '—'}
+                    </td>
+                    <td>
+                      <span
+                        className={`status-pill st-${ord.status.toLowerCase()}`}
                       >
-                        {ord.transaction_type}
-                      </td>
-                      <td className="num">
-                        {ord.filled_qty}/{ord.quantity}
-                      </td>
-                      <td className="num">
-                        {ord.average_price > 0
-                          ? `₹${Number(ord.average_price).toFixed(2)}`
-                          : '—'}
-                      </td>
-                      <td>
-                        <span
-                          className={`status-pill st-${ord.status.toLowerCase()}`}
-                        >
-                          {ord.status}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-
-        <section className="panel">
-          <h3 style={{ marginBottom: '0.9rem' }}>System Audit Log</h3>
-          <div className="audit-list">
-            {auditEvents.map((ev) => (
-              <div
-                key={ev.id}
-                className={`audit-item sev-${ev.severity.toLowerCase()}`}
-              >
-                <div className="audit-meta">
-                  <span>{ev.event_type}</span>
-                  <span>{new Date(ev.created_at).toLocaleTimeString()}</span>
-                </div>
-                <div>{ev.message}</div>
-              </div>
-            ))}
+                        {ord.status}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-        </section>
-      </div>
+        )}
+      </section>
     </div>
   );
 }

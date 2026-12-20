@@ -11,6 +11,18 @@ from zoneinfo import ZoneInfo
 
 from backtester import BacktestRequest, SimulatedBrokerLedger
 from database import db_session, log_audit_event, utc_now
+from declarative_strategy_engine import (
+    OPT_EXCHANGE_MAP,
+    TIMEFRAME_SECONDS,
+    DeclarativeStrategy,
+    DeclarativeStrategyDefinition,
+    LegSpec,
+)
+from greeks_engine import (
+    _time_to_expiry_years,
+    black76_price_and_greeks,
+    solve_implied_volatility,
+)
 from instrument_master import lookup_instrument
 from strategy_engine import EquityTickBreakout, NiftyCandleMomentumOptions
 from tick_collector import market_data_storage
@@ -39,7 +51,8 @@ def _release_os_memory() -> None:
 class LocalTickBacktestEngine:
     """
     1-Second High-Frequency Replay Engine backed by TimescaleDB `market_ticks`.
-    - Active-ticks-only 1-second buckets rolled up into 1-minute signal candles.
+    - Active-ticks-only 1-second buckets rolled up into 1m..60m signal candles.
+    - Supports built-in Python strategies and custom Declarative strategies.
     - Exact second-by-second option bid/ask fills, SL/TP & P&L tracking.
     - Explicit post-run memory cleanup and OS heap trimming.
     """
@@ -87,7 +100,6 @@ class LocalTickBacktestEngine:
                         }
                     )
         return results
-
     def _build_strategy_clone(self, strategy_id: str, override_params: dict[str, Any]):
         sid = strategy_id.strip().upper()
         if sid == "EQUITY_TICK_BREAKOUT":
@@ -95,18 +107,44 @@ class LocalTickBacktestEngine:
         elif sid == "NIFTY_1M_MOMENTUM_OPT":
             strat = NiftyCandleMomentumOptions()
         else:
-            raise ValueError(f"Unsupported strategy_id for local tick backtest: {strategy_id}")
-        try:
             with db_session() as conn:
                 row = conn.execute(
-                    "SELECT params_json FROM strategies WHERE strategy_id = ?", (sid,)
+                    "SELECT definition_json FROM declarative_strategies WHERE strategy_id = ?",
+                    (sid,),
                 ).fetchone()
-                if row and row["params_json"]:
-                    strat.params.update(json.loads(row["params_json"]))
-        except Exception:
-            pass
+            if not row or not row["definition_json"]:
+                raise ValueError(f"Unsupported strategy_id for local tick backtest: {strategy_id}")
+            defn = DeclarativeStrategyDefinition.model_validate_json(row["definition_json"])
+            strat = DeclarativeStrategy(defn)
+
+        if not isinstance(strat, DeclarativeStrategy):
+            try:
+                with db_session() as conn:
+                    row = conn.execute(
+                        "SELECT params_json FROM strategies WHERE strategy_id = ?", (sid,)
+                    ).fetchone()
+                    if row and row["params_json"]:
+                        strat.params.update(json.loads(row["params_json"]))
+            except Exception:
+                pass
 
         strat.params.update(override_params or {})
+        if isinstance(strat, DeclarativeStrategy):
+            if "pnl_basis" in strat.params:
+                strat.definition.risk.pnl_basis = strat.params["pnl_basis"]
+            if "allocated_capital" in strat.params:
+                strat.definition.risk.allocated_capital = float(strat.params["allocated_capital"])
+            if "combined_target" in strat.params:
+                strat.definition.risk.combined_target = float(strat.params["combined_target"])
+            if "combined_sl" in strat.params:
+                strat.definition.risk.combined_sl = float(strat.params["combined_sl"])
+            if "max_hold_candles" in strat.params:
+                strat.definition.risk.max_hold_candles = int(strat.params["max_hold_candles"])
+            if "max_entries_per_day" in strat.params:
+                strat.definition.schedule.max_entries_per_day = int(strat.params["max_entries_per_day"])
+            if "cooldown_seconds" in strat.params:
+                strat.definition.schedule.cooldown_seconds = int(strat.params["cooldown_seconds"])
+
         strat.status = "RUNNING"
         return strat
 
@@ -149,7 +187,6 @@ class LocalTickBacktestEngine:
         lookback = max(1, int(days))
         start_dt = max(min_avail, max_avail - timedelta(days=lookback))
         return start_dt, max_avail
-
     def _load_active_second_bars(
         self,
         pool,
@@ -197,6 +234,7 @@ class LocalTickBacktestEngine:
                             )
                         )
         return bars
+
     def _load_recorded_options_1s(
         self,
         pool,
@@ -235,7 +273,7 @@ class LocalTickBacktestEngine:
                         tok_int = int(tok)
                         entry = contracts.get(tok_int)
                         if entry is None:
-                            inst = lookup_instrument("NFO", sym)
+                            inst = lookup_instrument("NFO", sym) or lookup_instrument("BFO", sym)
                             lot_size = (
                                 int(inst["lot_size"]) if inst and inst.get("lot_size") else 65
                             )
@@ -247,6 +285,8 @@ class LocalTickBacktestEngine:
                             entry = {
                                 "instrument_token": tok_int,
                                 "tradingsymbol": sym,
+                                "exchange": inst["exchange"] if inst else "NFO",
+                                "expiry": str(inst.get("expiry") or "") if inst else "",
                                 "instrument_type": role,
                                 "strike": strike,
                                 "lot_size": lot_size,
@@ -264,8 +304,6 @@ class LocalTickBacktestEngine:
                         entry["bids"].append(float(bid) if bid and float(bid) > 0 else 0.0)
                         entry["asks"].append(float(ask) if ask and float(ask) > 0 else 0.0)
         return contracts
-
-
     @staticmethod
     def _lookup_option_asof(
         contract: dict[str, Any], target_dt: datetime
@@ -365,19 +403,32 @@ class LocalTickBacktestEngine:
                 sid = req.strategy_id.strip().upper()
                 exchange = req.exchange.strip().upper()
                 symbol = req.tradingsymbol.strip().upper()
-                if sid == "NIFTY_1M_MOMENTUM_OPT" and symbol not in ("NIFTY 50", "NIFTY"):
-                    symbol = "NIFTY 50"
-                    exchange = "NSE"
-
-                role = "SPOT" if symbol in ("NIFTY 50", "NIFTY BANK") else "CE"
-                if symbol.endswith("PE"):
-                    role = "PE"
 
                 override_params = dict(req.params or {})
                 if sid == "EQUITY_TICK_BREAKOUT" and "symbols" not in override_params:
                     override_params["symbols"] = [symbol]
 
                 strat = self._build_strategy_clone(sid, override_params)
+                is_declarative = isinstance(strat, DeclarativeStrategy)
+
+                if sid == "NIFTY_1M_MOMENTUM_OPT" and symbol not in ("NIFTY 50", "NIFTY"):
+                    symbol = "NIFTY 50"
+                    exchange = "NSE"
+                elif is_declarative:
+                    u = strat.definition.underlying
+                    if u == "BANKNIFTY" and symbol not in ("NIFTY BANK", "BANKNIFTY"):
+                        symbol = "NIFTY BANK"
+                        exchange = "NSE"
+                    elif u == "NIFTY" and symbol not in ("NIFTY 50", "NIFTY"):
+                        symbol = "NIFTY 50"
+                        exchange = "NSE"
+                    elif u in ("SENSEX", "BANKEX"):
+                        symbol = u
+                        exchange = "BSE"
+
+                role = "SPOT" if symbol in ("NIFTY 50", "NIFTY BANK", "SENSEX", "BANKEX") else "CE"
+                if symbol.endswith("PE"):
+                    role = "PE"
 
                 start_dt, end_dt = self._resolve_time_bounds(
                     pool,
@@ -396,14 +447,16 @@ class LocalTickBacktestEngine:
                     end_dt=end_dt,
                 )
                 if not bars:
+
                     raise ValueError(
                         f"No active 1-second tick bars found for {symbol} between "
                         f"{start_dt.astimezone(IST).isoformat()} and {end_dt.astimezone(IST).isoformat()}."
                     )
 
+                needs_options = sid == "NIFTY_1M_MOMENTUM_OPT" or is_declarative
                 recorded_options = (
                     self._load_recorded_options_1s(pool, start_dt, end_dt)
-                    if sid == "NIFTY_1M_MOMENTUM_OPT"
+                    if needs_options
                     else {}
                 )
 
@@ -413,31 +466,10 @@ class LocalTickBacktestEngine:
                     brokerage_per_order=req.brokerage_per_order,
                 )
                 spot_token = 256265
-                strat.on_start()
-                if isinstance(strat, EquityTickBreakout):
-                    strat._token_to_symbol = {spot_token: symbol}
-                elif isinstance(strat, NiftyCandleMomentumOptions):
-                    strat._nifty_token = spot_token
-
                 current_spot = 0.0
                 current_bucket_dt = bars[0][0]
                 bar_step = timedelta(seconds=1)
                 total_bars = len(bars)
-
-                def _pick_recorded_option(spot: float, option_type: str) -> dict | None:
-                    candidates = []
-                    for c in recorded_options.values():
-                        if c["instrument_type"] != option_type:
-                            continue
-                        asof = self._lookup_option_asof(c, current_bucket_dt)
-                        if asof is not None and asof[4] <= 300:
-                            candidates.append(c)
-                    if not candidates:
-                        return None
-                    return min(candidates, key=lambda c: abs(float(c["strike"]) - spot))
-
-                if isinstance(strat, NiftyCandleMomentumOptions):
-                    strat._pick_atm_option = _pick_recorded_option
 
                 def _sim_submit_signal(
                     *,
@@ -487,6 +519,122 @@ class LocalTickBacktestEngine:
                     return res
 
                 strat.submit_signal = _sim_submit_signal
+
+                if is_declarative:
+                    strat._spot_token = spot_token
+                    strat._is_backtest = True
+                    strat._candles = {tf: [] for tf in TIMEFRAME_SECONDS}
+                    strat._current_buckets = {}
+                    strat._prev_rule_vals = {}
+                    strat._open_legs = {}
+                    strat._peak_pnl = 0.0
+                    strat._entries_today = 0
+                    strat._entry_date = None
+                    strat._last_exit_ts = 0.0
+                    def _sim_resolve_leg_contract(leg: LegSpec, spot: float) -> dict:
+                        opt_exch = OPT_EXCHANGE_MAP.get(strat.definition.underlying, "NFO")
+                        candidates: list[dict] = []
+                        prices: dict[int, float] = {}
+                        for c in recorded_options.values():
+                            if c["instrument_type"] != leg.option_type:
+                                continue
+                            asof = self._lookup_option_asof(c, current_bucket_dt)
+                            if asof is not None and asof[4] <= 300:
+                                candidates.append(c)
+                                prices[int(c["instrument_token"])] = asof[0]
+
+                        if not candidates:
+                            raise ValueError(
+                                f"No recorded {leg.option_type} ticks available at {current_bucket_dt.astimezone(IST).isoformat()}."
+                            )
+
+                        strikes = sorted({float(c["strike"]) for c in candidates if float(c["strike"]) > 0})
+                        step = (
+                            min(strikes[i + 1] - strikes[i] for i in range(len(strikes) - 1))
+                            if len(strikes) > 1
+                            else (100.0 if strat.definition.underlying in ("BANKNIFTY", "SENSEX") else 50.0)
+                        )
+                        mode = leg.strike.mode
+                        if mode == "FIXED" and leg.strike.fixed_strike is not None:
+                            chosen = min(candidates, key=lambda c: abs(float(c["strike"]) - leg.strike.fixed_strike))
+                        elif mode in ("ATM", "ITM", "OTM", "OFFSET"):
+                            if mode == "ATM":
+                                target_strike = round(spot / step) * step
+                            elif mode == "OFFSET":
+                                target_strike = round((spot + leg.strike.offset) / step) * step
+                            elif mode == "ITM":
+                                shift = step * leg.strike.steps
+                                target_strike = round((spot - shift if leg.option_type == "CE" else spot + shift) / step) * step
+                            else:
+                                shift = step * leg.strike.steps
+                                target_strike = round((spot + shift if leg.option_type == "CE" else spot - shift) / step) * step
+                            chosen = min(candidates, key=lambda c: abs(float(c["strike"]) - target_strike))
+                        elif mode == "PREMIUM" and leg.strike.target_premium is not None:
+                            target_px = float(leg.strike.target_premium)
+                            chosen = min(candidates, key=lambda c: abs(prices.get(int(c["instrument_token"]), 0.0) - target_px))
+                        elif mode == "DELTA" and leg.strike.target_delta is not None:
+                            target_abs_delta = abs(float(leg.strike.target_delta))
+                            exp_str = candidates[0].get("expiry") or (current_bucket_dt + timedelta(days=3)).strftime("%Y-%m-%d")
+                            tte = _time_to_expiry_years(exp_str)
+
+                            def _delta_diff(c: dict) -> float:
+                                tok = int(c["instrument_token"])
+                                px = prices.get(tok, 0.0)
+                                k = float(c["strike"])
+                                iv = solve_implied_volatility(px, spot, k, tte, leg.option_type) if px > 0 else 0.16
+                                g = black76_price_and_greeks(spot, k, tte, iv, leg.option_type)
+                                return abs(abs(g["delta"]) - target_abs_delta)
+
+                            chosen = min(candidates, key=_delta_diff)
+                        else:
+                            chosen = min(candidates, key=lambda c: abs(float(c["strike"]) - spot))
+
+                        return {
+                            "exchange": chosen.get("exchange") or opt_exch,
+                            "tradingsymbol": chosen["tradingsymbol"],
+                            "instrument_token": int(chosen["instrument_token"]),
+                            "lot_size": int(chosen["lot_size"]),
+                        }
+
+                    def _sim_close_single_leg(leg_id: str, reason: str) -> None:
+                        leg = strat._open_legs.get(leg_id)
+                        if not leg:
+                            return
+                        exit_tx = "SELL" if leg["action"] == "BUY" else "BUY"
+                        _sim_submit_signal(
+                            exchange=leg["exchange"],
+                            tradingsymbol=leg["tradingsymbol"],
+                            transaction_type=exit_tx,
+                            quantity=int(leg["quantity"]),
+                            product=leg["product"],
+                            reason=reason,
+                        )
+                        del strat._open_legs[leg_id]
+                        if not strat._open_legs:
+                            strat._last_exit_ts = current_bucket_dt.timestamp()
+
+                    strat._resolve_leg_contract = _sim_resolve_leg_contract
+                    strat._close_single_leg = _sim_close_single_leg
+                else:
+                    strat.on_start()
+                    if isinstance(strat, EquityTickBreakout):
+                        strat._token_to_symbol = {spot_token: symbol}
+                    elif isinstance(strat, NiftyCandleMomentumOptions):
+                        strat._nifty_token = spot_token
+
+                        def _pick_recorded_option(spot: float, option_type: str) -> dict | None:
+                            candidates = []
+                            for c in recorded_options.values():
+                                if c["instrument_type"] != option_type:
+                                    continue
+                                asof = self._lookup_option_asof(c, current_bucket_dt)
+                                if asof is not None and asof[4] <= 300:
+                                    candidates.append(c)
+                            if not candidates:
+                                return None
+                            return min(candidates, key=lambda c: abs(float(c["strike"]) - spot))
+
+                        strat._pick_atm_option = _pick_recorded_option
                 # [minute_key, open, high, low, close, last_ts, last_bucket_end_dt, volume]
                 minute_bucket: list[Any] | None = None
 
@@ -525,9 +673,31 @@ class LocalTickBacktestEngine:
                                     {
                                         "instrument_token": opt_tok,
                                         "ltp": mark_bid,
+                                        "updated_at": ts,
                                         "exchange_timestamp": ts,
                                     }
                                 )
+                    elif is_declarative and strat._open_legs:
+                        for leg in list(strat._open_legs.values()):
+                            opt_tok = int(leg["instrument_token"])
+                            contract = recorded_options.get(opt_tok)
+                            if contract:
+                                asof = self._lookup_option_asof(contract, bucket_end_dt)
+                                if asof:
+                                    mark_px = (
+                                        (asof[1] if asof[1] > 0 else asof[0])
+                                        if leg["action"] == "BUY"
+                                        else (asof[2] if asof[2] > 0 else asof[0])
+                                    )
+                                    ledger.update_mark(leg["tradingsymbol"], mark_px)
+                                    strat.on_tick(
+                                        {
+                                            "instrument_token": opt_tok,
+                                            "ltp": mark_px,
+                                            "updated_at": ts,
+                                            "exchange_timestamp": ts,
+                                        }
+                                    )
 
                     path = (o_px, h_px, l_px, c_px) if c_px >= o_px else (o_px, l_px, h_px, c_px)
                     for px in path:
@@ -539,6 +709,7 @@ class LocalTickBacktestEngine:
                                 "instrument_token": spot_token,
                                 "ltp": px,
                                 "volume": vol,
+                                "updated_at": ts,
                                 "exchange_timestamp": ts,
                             }
                         )
@@ -565,7 +736,6 @@ class LocalTickBacktestEngine:
                         minute_bucket[7] += vol
 
                     ledger.record_equity(ts, spot_reference=c_px)
-
                 if bars:
                     last_bucket_dt, last_ts, _, _, _, last_close, _ = bars[-1]
                     current_bucket_dt = last_bucket_dt + bar_step

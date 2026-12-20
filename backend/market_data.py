@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Callable
 from fastapi import WebSocket
@@ -21,14 +22,43 @@ class MarketDataManager:
         self._order_update_cb: Callable[[dict], None] | None = None
         self._tick_listeners: list[Callable[[dict[int, dict]], None]] = []
 
+        # Offload strategy evaluation and order postbacks from the KiteTicker reactor thread
+        # so synchronous REST calls (kite.place_order / kite.quote) never stall incoming ticks.
+        self._strategy_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="strat-tick")
+        self._postback_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kite-postback")
+        self._pending_updates: dict[int, dict] = {}
+        self._dispatch_scheduled: bool = False
+
     def set_event_loop(self, loop: asyncio.AbstractEventLoop):
         self._loop = loop
 
     def set_order_update_callback(self, cb: Callable[[dict], None]):
         self._order_update_cb = cb
+
     def add_tick_listener(self, cb: Callable[[dict[int, dict]], None]):
-        if cb not in self._tick_listeners:
-            self._tick_listeners.append(cb)
+        with self._lock:
+            if cb not in self._tick_listeners:
+                self._tick_listeners.append(cb)
+
+    def _flush_tick_listeners(self):
+        while True:
+            with self._lock:
+                if not self._pending_updates:
+                    self._dispatch_scheduled = False
+                    return
+                batch = self._pending_updates
+                self._pending_updates = {}
+                listeners = list(self._tick_listeners)
+
+            for listener in listeners:
+                try:
+                    listener(batch)
+                except Exception as exc:
+                    log_audit_event(
+                        "TICK_LISTENER_ERROR",
+                        f"Strategy tick dispatch error: {exc}",
+                        severity="ERROR",
+                    )
 
     def start(self, api_key: str, access_token: str, default_tokens: list[int] | None = None):
         self.stop()
@@ -72,16 +102,12 @@ class MarketDataManager:
                     }
                     self.latest_ticks[token] = entry
                     updates[token] = entry
-            if updates and self._tick_listeners:
-                for listener in list(self._tick_listeners):
-                    try:
-                        listener(updates)
-                    except Exception as exc:
-                        log_audit_event(
-                            "TICK_LISTENER_ERROR",
-                            f"Strategy tick dispatch error: {exc}",
-                            severity="ERROR",
-                        )
+
+                if updates and self._tick_listeners:
+                    self._pending_updates.update(updates)
+                    if not self._dispatch_scheduled:
+                        self._dispatch_scheduled = True
+                        self._strategy_executor.submit(self._flush_tick_listeners)
 
             if updates and self._loop and self._ws_clients:
                 asyncio.run_coroutine_threadsafe(
@@ -97,11 +123,15 @@ class MarketDataManager:
             log_audit_event("WS_ERROR", f"KiteTicker error ({code}): {reason}", severity="ERROR")
 
         def on_order_update(ws, data):
-            if self._order_update_cb:
-                try:
-                    self._order_update_cb(data)
-                except Exception as exc:
-                    log_audit_event("POSTBACK_ERROR", f"Order postback failed: {exc}", severity="ERROR")
+            cb = self._order_update_cb
+            if cb:
+                payload = dict(data)
+                def _run_postback():
+                    try:
+                        cb(payload)
+                    except Exception as exc:
+                        log_audit_event("POSTBACK_ERROR", f"Order postback failed: {exc}", severity="ERROR")
+                self._postback_executor.submit(_run_postback)
 
         kws.on_connect = on_connect
         kws.on_ticks = on_ticks

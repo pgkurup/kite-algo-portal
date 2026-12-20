@@ -1,0 +1,44 @@
+/* 1. Make Positions, History, and Recent Orders tables vertically scrollable */
+.table-wrapper {
+  max-height: 360px;
+  overflow-y: auto;
+  overflow-x: auto;
+}
+
+/* 2. Keep table column headers pinned while scrolling */
+.signals-table thead th {
+  position: sticky;
+  top: 0;
+  background-color: var(--panel-bg, #13171f); /* Matches your dark card background */
+  z-index: 2;
+}
+
+/* 3. Make System Audit Log scrollable (slightly shorter to align with Recent Orders) */
+.audit-list {
+  max-height: 330px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+/* 4. Optional: Clean dark-theme scrollbar styling */
+.table-wrapper::-webkit-scrollbar,
+.audit-list::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.table-wrapper::-webkit-scrollbar-track,
+.audit-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.table-wrapper::-webkit-scrollbar-thumb,
+.audit-list::-webkit-scrollbar-thumb {
+  background: #2b3240;
+  border-radius: 3px;
+}
+
+.table-wrapper::-webkit-scrollbar-thumb:hover,
+.audit-list::-webkit-scrollbar-thumb:hover {
+  background: #3d4659;
+}

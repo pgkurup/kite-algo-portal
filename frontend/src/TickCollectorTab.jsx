@@ -271,7 +271,13 @@ export default function TickCollectorTab({ apiBase = "/api" }) {
               marginTop: "4px",
             }}
           >
-            {!status.is_recording ? "STOPPED" : status.is_streaming ? "RECORDING (LIVE)" : "WAITING FOR WINDOW"}
+            {!status.is_recording
+              ? "STOPPED"
+              : status.is_streaming
+              ? "RECORDING (LIVE)"
+              : status.within_window
+              ? "CONNECTING..."
+              : "WAITING FOR WINDOW"}
           </div>
           <div style={{ fontSize: "11px", color: "#9ca3af", marginTop: "2px" }}>
             Window: {status.start_time} – {status.stop_time} IST

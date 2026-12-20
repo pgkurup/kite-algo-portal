@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from declarative_strategy_engine import declarative_strategy_service, xml_to_declarative_json
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from kiteconnect import KiteConnect
@@ -62,6 +63,16 @@ from risk_engine import check_daily_loss_guardrail, _ensure_ist_daily_rollover
 from fastapi import Response
 from pydantic import BaseModel
 from tick_collector import market_data_storage, tick_collector
+from datetime import datetime, timedelta, timezone
+from oms import (
+    OrderRequest,
+    get_trading_mode,
+    set_trading_mode,
+    place_order,
+    list_orders,
+    list_positions,
+    get_daily_pnl_history,
+)
 
 def _boot_live_services():
     """Starts KiteTicker and syncs instruments/reconciler when a valid session exists."""
@@ -83,10 +94,17 @@ def _boot_live_services():
         access_token=session["access_token"],
         default_tokens=default_tokens,
     )
+    if tick_collector.is_recording:
+        tick_collector._disconnect_ws("Session refreshed via login")
+        tick_collector._sync_stream_with_schedule()
+
+    strategy_engine.refresh_subscriptions()
+
     try:
         reconcile_broker_state()
     except Exception:
         pass
+
 async def periodic_risk_watchdog_loop(interval_seconds: int = 2):
     while True:
         try:
@@ -102,7 +120,9 @@ async def lifespan(app: FastAPI):
     init_db()
     market_data_storage.init_schema()
     market_data.set_event_loop(asyncio.get_running_loop())
+    market_data.set_order_update_callback(handle_broker_order_update)
     strategy_engine.initialize()
+    declarative_strategy_service.load_all_into_engine()
     recovery_engine.run_recovery(trigger_type="BOOT", halt_on_drift=True)
     log_audit_event("SYSTEM_STARTUP", "FastAPI server started and SQLite initialized.")
 
@@ -414,7 +434,7 @@ def api_place_order(payload: OrderRequest):
 
 
 @app.get("/api/orders")
-def api_list_orders(mode: str | None = None, limit: int = 50):
+def api_list_orders(mode: str | None = None, limit: int = 1000):
     return {"orders": list_orders(mode=mode, limit=limit)}
 
 
@@ -472,7 +492,7 @@ class KillSwitchRequest(BaseModel):
 def api_risk_status(mode: str | None = None):
     active_mode = (mode or get_trading_mode()).upper()
     return {
-        "limits": get_risk_limits(),
+        "limits": get_risk_limits(mode=active_mode),
         "pnl": compute_daily_pnl(active_mode),
     }
 
@@ -522,9 +542,30 @@ def api_dashboard():
             "net": equity_margin.get("net", 0.0),
         },
         "positions": list_positions(mode=mode),
-        "orders": list_orders(mode=mode, limit=25),
+        "orders": list_orders(mode=mode, limit=1000),
         "audit_events": events,
     }
+
+@app.get("/api/audit-logs")
+def api_audit_logs(days: int = 30, limit: int = 5000):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with db_session() as conn:
+        events = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, event_type, severity, message, metadata_json, created_at
+                FROM audit_events
+                WHERE created_at >= ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (cutoff, limit),
+            ).fetchall()
+        ]
+    return {"audit_events": events}
+
+
 # --- Historical Strategy Backtester (Phase 4B) ---
 class ExtendedBacktestRequest(BacktestRequest):
     data_source: str = "kite_historical"  # "kite_historical" | "local_ticks"
@@ -610,6 +651,52 @@ def api_update_strategy_params(strategy_id: str, payload: StrategyParamsRequest)
         return strategy_engine.update_params(strategy_id, payload.params)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+class XmlConvertRequest(BaseModel):
+    xml: str
+
+
+class DeclarativeSaveRequest(BaseModel):
+    definition: dict
+    source_xml: str | None = None
+
+
+@app.post("/api/declarative-strategies/convert-xml")
+def convert_declarative_xml(req: XmlConvertRequest):
+    try:
+        return {"definition": xml_to_declarative_json(req.xml)}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/declarative-strategies/validate")
+def validate_declarative_strategy(req: DeclarativeSaveRequest):
+    try:
+        return declarative_strategy_service.validate_definition(req.definition)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/declarative-strategies")
+def list_declarative_strategies():
+    return {"strategies": declarative_strategy_service.list_definitions()}
+
+
+@app.post("/api/declarative-strategies")
+def save_declarative_strategy(req: DeclarativeSaveRequest):
+    try:
+        return declarative_strategy_service.save_definition(req.definition, source_xml=req.source_xml)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/declarative-strategies/{strategy_id}")
+def delete_declarative_strategy(strategy_id: str):
+    try:
+        return declarative_strategy_service.delete_definition(strategy_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
 # --- Option Greeks & AutoHedger Endpoints (Phase 3A) ---
 
 class HedgerConfigUpdate(BaseModel):
@@ -944,4 +1031,6 @@ def export_ticks_csv(
 # --- Historical Strategy Backtester (Phase 4B) ---
 
 
-
+@app.get("/api/pnl/history")
+def api_pnl_history(mode: str | None = None, days: int = 30):
+    return {"history": get_daily_pnl_history(mode=mode, days=days)}
