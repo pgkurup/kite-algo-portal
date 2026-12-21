@@ -540,6 +540,35 @@ class DeclarativeStrategy(BaseStrategy):
             tokens.add(int(leg["instrument_token"]))
         return list(tokens)
 
+    def _required_timeframes_and_bars(self) -> dict[str, int]:
+        """
+        Returns {timeframe: min_bars_needed} only for rules that actually require
+        historical candles. Returns {} for pure single-candle price rules (e.g. CLOSE > OPEN).
+        """
+        raw_fields = {"OPEN", "HIGH", "LOW", "CLOSE", "CONST"}
+        needed: dict[str, int] = {}
+
+        for sig in self.definition.signals.values():
+            for rule in sig.rules:
+                if rule.type == "CONSECUTIVE":
+                    needed[sig.timeframe] = max(needed.get(sig.timeframe, 0), rule.count + 2)
+                    continue
+
+                is_crossover = rule.op in ("CROSSES_ABOVE", "CROSSES_BELOW")
+                for side in (rule.left, rule.right):
+                    if side.field == "CONST":
+                        continue
+                    tf = side.tf or sig.timeframe
+                    if side.field in raw_fields:
+                        if is_crossover:
+                            needed[tf] = max(needed.get(tf, 0), 5)
+                    else:
+                        bars = max(30, int(side.period) * 3 + 10)
+                        needed[tf] = max(needed.get(tf, 0), min(bars, 150))
+
+        return needed
+
+
     def on_start(self) -> None:
         with self._rt_lock:
             spot_inst = self._resolve_spot_instrument()
@@ -553,7 +582,11 @@ class DeclarativeStrategy(BaseStrategy):
             self._candles_held = 0
             self._entering_batch = False
             self._restore_open_legs_from_db()
-            self._warmup_from_timescaledb(self._spot_token)
+
+            needed = self._required_timeframes_and_bars()
+            if needed:
+                self._warmup_from_timescaledb(self._spot_token, needed)
+
 
     def on_stop(self) -> None:
         with self._rt_lock:
@@ -588,46 +621,92 @@ class DeclarativeStrategy(BaseStrategy):
             item["ltp"] = float(item["entry_price"])
             self._open_legs[item["leg_id"]] = item
 
-    def _warmup_from_timescaledb(self, spot_token: int) -> None:
+    def _resample_from_1m(self, candles_1m: list[dict], tf_seconds: int) -> list[dict]:
+        if tf_seconds == 60:
+            return candles_1m[-120:]
+        grouped: dict[datetime, dict] = {}
+        for c in candles_1m:
+            dt_ist = datetime.fromisoformat(c["timestamp"])
+            b_start = self._bucket_start_ist(dt_ist, tf_seconds)
+            existing = grouped.get(b_start)
+            if existing is None:
+                grouped[b_start] = {
+                    "timestamp": b_start.isoformat(),
+                    "open": c["open"],
+                    "high": c["high"],
+                    "low": c["low"],
+                    "close": c["close"],
+                }
+            else:
+                existing["high"] = max(existing["high"], c["high"])
+                existing["low"] = min(existing["low"], c["low"])
+                existing["close"] = c["close"]
+        ordered = [grouped[k] for k in sorted(grouped.keys())]
+        return ordered[:-1][-120:] if len(ordered) > 1 else ordered
+
+    def _warmup_from_timescaledb(self, spot_token: int, needed: dict[str, int]) -> None:
         pool = getattr(market_data_storage, "_pool", None)
-        if not pool:
+        if not pool or not needed:
             return
+
+        max_tf_sec = max(TIMEFRAME_SECONDS[tf] for tf in needed)
+        max_bars = max(needed.values())
+        trading_days = max(1, math.ceil((max_tf_sec * max_bars) / 22500.0))
+        lookback_days = min(7, trading_days + 3)
+
         try:
-            with pool.connection() as conn:
-                for tf, sec in TIMEFRAME_SECONDS.items():
-                    sql = f"""
-                        SELECT
-                            time_bucket(INTERVAL '{sec} seconds', exchange_timestamp) AS bucket,
-                            FIRST(last_price, exchange_timestamp) AS open,
-                            MAX(last_price) AS high,
-                            MIN(last_price) AS low,
-                            LAST(last_price, exchange_timestamp) AS close
-                        FROM market_ticks
-                        WHERE instrument_token = %s
-                          AND exchange_timestamp >= NOW() - INTERVAL '7 days'
-                        GROUP BY bucket
-                        ORDER BY bucket DESC
-                        LIMIT 120;
+            with pool.connection(timeout=3.0) as conn:
+                has_ticks = conn.execute(
                     """
-                    rows = conn.execute(sql, (spot_token,)).fetchall()
-                    if rows:
-                        completed = list(reversed(rows[1:]))
-                        self._candles[tf] = [
-                            {
-                                "timestamp": r[0].astimezone(IST).isoformat(),
-                                "open": float(r[1]),
-                                "high": float(r[2]),
-                                "low": float(r[3]),
-                                "close": float(r[4]),
-                            }
-                            for r in completed
-                        ]
+                    SELECT 1 FROM market_ticks
+                    WHERE instrument_token = %s
+                      AND exchange_timestamp >= NOW() - make_interval(days => %s)
+                    LIMIT 1;
+                    """,
+                    (spot_token, lookback_days),
+                ).fetchone()
+                if not has_ticks:
+                    return
+
+                rows = conn.execute(
+                    """
+                    SELECT
+                        time_bucket(INTERVAL '60 seconds', exchange_timestamp) AS bucket,
+                        FIRST(last_price, exchange_timestamp) AS open,
+                        MAX(last_price) AS high,
+                        MIN(last_price) AS low,
+                        LAST(last_price, exchange_timestamp) AS close
+                    FROM market_ticks
+                    WHERE instrument_token = %s
+                      AND exchange_timestamp >= NOW() - make_interval(days => %s)
+                    GROUP BY bucket
+                    ORDER BY bucket ASC;
+                    """,
+                    (spot_token, lookback_days),
+                ).fetchall()
+
+                if not rows:
+                    return
+
+                candles_1m = [
+                    {
+                        "timestamp": r[0].astimezone(IST).isoformat(),
+                        "open": float(r[1]),
+                        "high": float(r[2]),
+                        "low": float(r[3]),
+                        "close": float(r[4]),
+                    }
+                    for r in rows
+                ]
+                for tf in needed:
+                    self._candles[tf] = self._resample_from_1m(candles_1m, TIMEFRAME_SECONDS[tf])
         except Exception as exc:
             log_audit_event(
                 "DECL_WARMUP_WARN",
                 f"[{self.strategy_id}] TimescaleDB warmup skipped: {exc}",
                 severity="WARN",
             )
+
 
     def _bucket_start_ist(self, dt_ist: datetime, tf_seconds: int) -> datetime:
         mins = dt_ist.hour * 60 + dt_ist.minute
