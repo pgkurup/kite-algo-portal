@@ -2,6 +2,7 @@
 set -euo pipefail
 
 APP_DIR="/opt/algo-trading/kite-algo-portal"
+MODE="${1:-}"
 
 cd "$APP_DIR"
 
@@ -10,7 +11,13 @@ sed -i '/^[[:space:]]*userns_mode:[[:space:]]*keep-id[[:space:]]*$/d' compose.ya
 sed -i '/^[[:space:]]*user:[[:space:]]*"1000:1000"[[:space:]]*$/d' compose.yaml
 
 echo "2. Rebuilding and restarting Docker containers..."
-docker compose up -d --build --force-recreate --remove-orphans
+if [[ "$MODE" == "mock" ]]; then
+  echo "   -> Starting WITH mock container enabled..."
+  docker compose --profile mock up -d --build --force-recreate --remove-orphans
+else
+  echo "   -> Starting WITHOUT mock container..."
+  docker compose up -d --build --force-recreate --remove-orphans
+fi
 
 echo "3. Cleaning up dangling images..."
 docker image prune -f
