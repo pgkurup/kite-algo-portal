@@ -3,14 +3,14 @@ import math
 import random
 import threading
 import uuid
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 
 from auth_service import get_kite_client
-from database import db_session, log_audit_event, utc_now
+from database import db_session, log_audit_event
 from declarative_strategy_engine import (
     OPT_EXCHANGE_MAP,
     TIMEFRAME_SECONDS,
@@ -24,6 +24,23 @@ from instrument_master import lookup_instrument
 from strategy_engine import EquityTickBreakout, NiftyCandleMomentumOptions
 
 IST = ZoneInfo("Asia/Kolkata")
+
+
+def ist_now() -> datetime:
+    return datetime.now(IST)
+
+
+def ist_now_iso() -> str:
+    return datetime.now(IST).isoformat()
+
+
+def to_ist(raw_dt: Any) -> datetime:
+    if isinstance(raw_dt, datetime):
+        return raw_dt.astimezone(IST) if raw_dt.tzinfo else raw_dt.replace(tzinfo=IST)
+    if raw_dt:
+        dt = datetime.fromisoformat(str(raw_dt).replace("Z", "+00:00"))
+        return dt.astimezone(IST) if dt.tzinfo else dt.replace(tzinfo=IST)
+    return datetime.now(IST)
 
 
 class BacktestRequest(BaseModel):
@@ -42,6 +59,7 @@ class BacktestRequest(BaseModel):
 class SimulatedBrokerLedger:
     """
     Isolated in-memory OMS + fill simulator matching live PAPER execution.
+    All timestamps strictly use IST (Asia/Kolkata).
     """
 
     def __init__(
@@ -59,7 +77,7 @@ class SimulatedBrokerLedger:
         self.option_anchor: dict[str, tuple[float, float, str]] = {}
         self.trades: list[dict[str, Any]] = []
         self.equity_curve: list[dict[str, Any]] = []
-        self.current_timestamp: str = utc_now()
+        self.current_timestamp: str = ist_now_iso()
 
     def update_mark(self, tradingsymbol: str, price: float) -> None:
         if price > 0:
@@ -87,8 +105,8 @@ class SimulatedBrokerLedger:
                 if tradingsymbol in self.option_anchor:
                     _, _, entry_ts = self.option_anchor[tradingsymbol]
                     try:
-                        t0 = datetime.fromisoformat(entry_ts.replace("Z", "+00:00"))
-                        t1 = datetime.fromisoformat(self.current_timestamp.replace("Z", "+00:00"))
+                        t0 = to_ist(entry_ts)
+                        t1 = to_ist(self.current_timestamp)
                         mins_held = max(0.0, (t1 - t0).total_seconds() / 60.0)
                         est -= mins_held * 0.30
                     except Exception:
@@ -98,6 +116,7 @@ class SimulatedBrokerLedger:
         except Exception:
             pass
         return round(max(25.0, spot * 0.004), 2)
+
     def execute_order(
         self,
         *,
@@ -211,6 +230,8 @@ class SimulatedBrokerLedger:
                 "equity": self.total_equity(spot_reference),
             }
         )
+
+
 class BacktestEngine:
     def __init__(self):
         self._lock = threading.Lock()
@@ -256,6 +277,7 @@ class BacktestEngine:
             if "max_entries_per_day" in strat.params:
                 strat.definition.schedule.max_entries_per_day = int(strat.params["max_entries_per_day"])
 
+        strat._is_backtest = True
         strat.status = "RUNNING"
         return strat
 
@@ -272,7 +294,8 @@ class BacktestEngine:
 
         rng = random.Random(42)
         px = float(base_price or 25950.0)
-        today_ist = datetime.now(IST).replace(hour=9, minute=15, second=0, microsecond=0)
+        now_ist = ist_now()
+        today_ist = now_ist.replace(hour=9, minute=15, second=0, microsecond=0)
 
         candles = []
         num_days = max(1, min(int(days), 10))
@@ -283,7 +306,7 @@ class BacktestEngine:
             bars_in_session = 375 // step_minutes if step_minutes < 1440 else 1
             for i in range(bars_in_session):
                 bar_dt = day_start + timedelta(minutes=i * step_minutes)
-                if bar_dt > datetime.now(IST):
+                if bar_dt > now_ist:
                     break
                 ts = bar_dt.isoformat()
                 noise = rng.gauss(0, px * 0.00035)
@@ -303,6 +326,7 @@ class BacktestEngine:
                 )
                 px = close_px
         return candles
+
     def _fetch_kite_candles(
         self, token: int, from_dt: datetime, to_dt: datetime, interval: str
     ) -> list[dict[str, Any]]:
@@ -317,11 +341,7 @@ class BacktestEngine:
             return []
         return [
             {
-                "date": (
-                    c["date"].isoformat()
-                    if hasattr(c["date"], "isoformat")
-                    else str(c["date"])
-                ),
+                "date": to_ist(c["date"]).isoformat(),
                 "open": float(c["open"]),
                 "high": float(c["high"]),
                 "low": float(c["low"]),
@@ -338,20 +358,20 @@ class BacktestEngine:
         interval: str,
         days: int,
         use_synthetic_fallback: bool,
-    ) -> tuple[int, list[dict[str, Any]], str]:
+    ) -> tuple[int, list[dict[str, Any]], str, datetime, datetime]:
         inst = lookup_instrument(exchange, tradingsymbol)
         token = int(inst["instrument_token"]) if inst else 256265
         base_price = float(inst["last_price"]) if inst and inst.get("last_price") else 0.0
         if base_price <= 0:
             base_price = 25950.0 if "NIFTY" in tradingsymbol.upper() else 1500.0
 
-        to_dt = datetime.now(timezone.utc)
+        to_dt = ist_now()
         from_dt = to_dt - timedelta(days=max(1, min(int(days), 60)))
 
         try:
             normalized = self._fetch_kite_candles(token, from_dt, to_dt, interval)
             if normalized:
-                return token, normalized, "KITE_HISTORICAL"
+                return token, normalized, "KITE_HISTORICAL", from_dt, to_dt
         except Exception as exc:
             if not use_synthetic_fallback:
                 raise ValueError(
@@ -364,7 +384,13 @@ class BacktestEngine:
                 f"No Kite historical candles returned for {exchange}:{tradingsymbol} over the last {days} day(s)."
             )
 
-        return token, self._generate_synthetic_candles(base_price, interval, days), "SYNTHETIC_REPLAY"
+        return (
+            token,
+            self._generate_synthetic_candles(base_price, interval, days),
+            "SYNTHETIC_REPLAY",
+            from_dt,
+            to_dt,
+        )
 
     def _compute_metrics(
         self,
@@ -427,6 +453,7 @@ class BacktestEngine:
             "max_drawdown_pct": round(max_dd_pct, 2),
             "sharpe_ratio": sharpe,
         }
+
     def run_backtest(self, req: BacktestRequest) -> dict[str, Any]:
         with self._lock:
             sid = req.strategy_id.strip().upper()
@@ -449,7 +476,7 @@ class BacktestEngine:
                 exchange = spot_exch
                 symbol = spot_sym
 
-            token, candles, data_source = self._load_candles(
+            token, candles, data_source, from_dt, to_dt = self._load_candles(
                 exchange=exchange,
                 tradingsymbol=symbol,
                 interval=req.interval,
@@ -464,10 +491,26 @@ class BacktestEngine:
             )
 
             current_spot = 0.0
-            current_bar_dt = datetime.now(IST)
+            current_bar_dt = ist_now()
+            current_ts_min = ""
             # Maps synthetic option tradingsymbol -> {strike, option_type, expiry_dt, lot_size}
             synth_contracts: dict[str, dict[str, Any]] = {}
             sim_iv = 0.16
+
+            option_bars_cache: dict[int, dict[str, dict[str, float]]] = {}
+
+            def _get_option_bar(opt_token: int, ts_minute: str) -> dict[str, float] | None:
+                if opt_token not in option_bars_cache:
+                    by_min: dict[str, dict[str, float]] = {}
+                    if data_source == "KITE_HISTORICAL" and 0 < opt_token < 999000:
+                        try:
+                            bars = self._fetch_kite_candles(opt_token, from_dt, to_dt, req.interval)
+                            for b in bars:
+                                by_min[b["date"][:16]] = b
+                        except Exception:
+                            pass
+                    option_bars_cache[opt_token] = by_min
+                return option_bars_cache[opt_token].get(ts_minute)
 
             def _sim_tte_years(expiry_dt: datetime) -> float:
                 secs = (expiry_dt - current_bar_dt).total_seconds()
@@ -497,6 +540,10 @@ class BacktestEngine:
                 px = float(price or 0.0)
                 if px <= 0 and tradingsymbol in synth_contracts:
                     px = _price_synth_option(tradingsymbol, current_spot)
+                if px <= 0 and isinstance(strat, NiftyCandleMomentumOptions) and strat._open_option_token:
+                    opt_bar = _get_option_bar(strat._open_option_token, current_ts_min)
+                    if opt_bar:
+                        px = float(opt_bar["close"])
                 res = ledger.execute_order(
                     exchange=exchange,
                     tradingsymbol=tradingsymbol,
@@ -513,7 +560,6 @@ class BacktestEngine:
 
             if is_declarative:
                 strat._spot_token = token
-                strat._is_backtest = True
                 strat._candles = {tf: [] for tf in TIMEFRAME_SECONDS}
                 strat._current_buckets = {}
                 strat._prev_rule_vals = {}
@@ -619,23 +665,6 @@ class BacktestEngine:
                 elif isinstance(strat, NiftyCandleMomentumOptions):
                     strat._nifty_token = token
 
-            option_bars_cache: dict[int, dict[str, dict[str, float]]] = {}
-            from_dt = datetime.now(timezone.utc) - timedelta(days=max(1, min(int(req.days), 60)))
-            to_dt = datetime.now(timezone.utc)
-
-            def _get_option_bar(opt_token: int, ts_minute: str) -> dict[str, float] | None:
-                if opt_token not in option_bars_cache:
-                    by_min: dict[str, dict[str, float]] = {}
-                    if data_source == "KITE_HISTORICAL" and opt_token < 999000:
-                        try:
-                            bars = self._fetch_kite_candles(opt_token, from_dt, to_dt, req.interval)
-                            for b in bars:
-                                by_min[b["date"][:16]] = b
-                        except Exception:
-                            pass
-                    option_bars_cache[opt_token] = by_min
-                return option_bars_cache[opt_token].get(ts_minute)
-
             if isinstance(strat, NiftyCandleMomentumOptions):
                 orig_picker = strat._pick_atm_option
 
@@ -657,14 +686,10 @@ class BacktestEngine:
             for bar in candles:
                 ts = bar["date"]
                 ts_min = ts[:16]
+                current_ts_min = ts_min
                 ledger.current_timestamp = ts
                 try:
-                    parsed_dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                    current_bar_dt = (
-                        parsed_dt.astimezone(IST)
-                        if parsed_dt.tzinfo
-                        else parsed_dt.replace(tzinfo=IST)
-                    )
+                    current_bar_dt = to_ist(ts)
                 except Exception:
                     pass
 
@@ -766,7 +791,7 @@ class BacktestEngine:
 
             metrics = self._compute_metrics(req.initial_capital, ledger)
             run_id = f"BT-{uuid.uuid4().hex[:10].upper()}"
-            created_at = utc_now()
+            created_at = ist_now_iso()
 
             curve = ledger.equity_curve
             if len(curve) > 150:

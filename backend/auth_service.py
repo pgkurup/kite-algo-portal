@@ -6,6 +6,7 @@ import requests
 from fastapi import HTTPException
 from kiteconnect import KiteConnect
 from config import SESSION_FILE, CREDS_FILE
+from config import SESSION_FILE, CREDS_FILE, MOCK_BROKER_URL
 
 
 def save_credentials(updates: dict):
@@ -54,7 +55,16 @@ def clear_session():
         SESSION_FILE.unlink()
 
 
-def get_kite_client() -> KiteConnect:
+def get_kite_client(force_live: bool = False) -> KiteConnect:
+    # Lazy import avoids circular dependency with oms.py
+    from oms import get_trading_mode
+
+    mode = "LIVE" if force_live else get_trading_mode()
+    if mode == "MOCK":
+        kite = KiteConnect(api_key="mock_api_key", root=MOCK_BROKER_URL)
+        kite.set_access_token("mock_access_token")
+        return kite
+
     session = load_session()
     if not session or not session.get("api_key") or not session.get("access_token"):
         raise HTTPException(status_code=401, detail="No active Zerodha session found.")

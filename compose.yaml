@@ -13,6 +13,7 @@ services:
       - TZ=Asia/Kolkata
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
       - TIMESCALE_DSN=postgresql://kite_ticks:kite_ticks_secret@kite-timescaledb:5432/market_data
+      - MOCK_BROKER_URL=http://mock-broker:8001
     command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 
   frontend:
@@ -46,4 +47,20 @@ services:
       - ./data/timescaledb:/var/lib/postgresql/data:Z
     tmpfs:
       - /run/postgresql:rw,noexec,nosuid,size=64m
+    restart: unless-stopped
+
+  mock-broker:
+    build: ./mock_broker
+    container_name: kite-mock-broker
+    profiles: ["mock"]
+    ports:
+      - "127.0.0.1:8001:8001"
+    volumes:
+      - ./mock_broker:/app:Z
+    environment:
+      - TZ=Asia/Kolkata
+      - TIMESCALE_DSN=postgresql://kite_ticks:kite_ticks_secret@kite-timescaledb:5432/market_data
+    mem_limit: 256m
+    mem_reservation: 128m
+    command: uvicorn main:app --host 0.0.0.0 --port 8001 --reload
     restart: unless-stopped

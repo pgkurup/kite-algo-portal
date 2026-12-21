@@ -141,16 +141,16 @@ body {
   cursor: pointer;
 }
 
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 1.5rem;
+}
+
 .btn-logout:hover {
   color: var(--text-primary);
   border-color: var(--text-secondary);
-}
-
-/* Tabs */
-.tabs {
-  display: flex;
-  gap: 0.5rem;
-  margin-bottom: 1.5rem;
 }
 
 .tab-btn {
@@ -457,6 +457,17 @@ body {
   background: var(--danger);
   color: #fff;
 }
+
+.mode-switch button.active-mock {
+  background: #6366f1;
+  color: #fff;
+}
+
+.mode-switch button:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 
 .reconcile-banner {
   display: flex;

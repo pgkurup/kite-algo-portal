@@ -1,6 +1,9 @@
 import { useState, useEffect, useCallback } from 'react';
 
-export default function AutoHedgerTab({ apiBase }) {
+export default function AutoHedgerTab({
+  apiBase,
+  mockStatus = { available: false, enabled: false },
+}) {
 const [mode, setMode] = useState('PAPER');
 const [manualOverride, setManualOverride] = useState(false);
 
@@ -204,38 +207,50 @@ useEffect(() => {
         </div>
 
         <div className="mode-controls">
-          <div className="mode-switch"
+          <div
+            className="mode-switch"
             title={
               isEnabled
-                ? 'Pause AutoHedger first before switching PAPER / LIVE view'
-                : 'Switch PAPER / LIVE exposure view'
+                ? 'Pause AutoHedger first before switching PAPER / MOCK / LIVE view'
+                : 'Switch PAPER / MOCK / LIVE exposure view'
             }
             style={isEnabled ? { opacity: 0.6, cursor: 'not-allowed' } : undefined}
           >
-       <button
-         type="button"
-         className={mode === 'PAPER' ? 'active-paper' : ''}
-         disabled={isEnabled}
-         onClick={() => {
-           setManualOverride(true);
-           setMode('PAPER');
-         }}
-       >
-         PAPER
-       </button>
-       <button
-         type="button"
-         className={mode === 'LIVE' ? 'active-live' : ''}
-         disabled={isEnabled}
-         onClick={() => {
-           setManualOverride(true);
-           setMode('LIVE');
-         }}
-       >
-         LIVE
-       </button>
-          </div>
+            {['PAPER', 'MOCK', 'LIVE'].map((m) => {
+              const isMockLocked =
+                m === 'MOCK' && (!mockStatus?.available || !mockStatus?.enabled);
+              const activeClass =
+                mode === m
+                  ? m === 'PAPER'
+                    ? 'active-paper'
+                    : m === 'MOCK'
+                    ? 'active-mock'
+                    : 'active-live'
+                  : '';
 
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  disabled={isEnabled || isMockLocked}
+                  className={activeClass}
+                  title={
+                    isMockLocked
+                      ? !mockStatus?.available
+                        ? 'Mock Broker container is offline'
+                        : 'Enable Mock API in Mock Lab tab first'
+                      : `View ${m} exposure`
+                  }
+                  onClick={() => {
+                    setManualOverride(true);
+                    setMode(m);
+                  }}
+                >
+                  {m}
+                </button>
+              );
+            })}
+          </div>
           <button
             type="button"
             className={isEnabled ? 'btn-strat-pause' : 'btn-strat-start'}

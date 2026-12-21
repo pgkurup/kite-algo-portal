@@ -20,7 +20,13 @@ const toIstTimestampMs = (isoStr) => {
   ).getTime();
 };
 
-export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) {
+export default function DashboardTab({
+  apiBase = 'http://localhost:8000/api',
+  mockStatus = { available: false, enabled: false },
+  externalTradingMode,
+  onModeChanged,
+}) {
+
   const wsUrl = apiBase.replace(/^http/, 'ws').replace(/\/api\/?$/, '') + '/ws/ticks';
 
   const [dashboard, setDashboard] = useState(null);
@@ -92,6 +98,12 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
     const timer = setInterval(fetchDashboard, 15000);
     return () => clearInterval(timer);
   }, [fetchDashboard]);
+
+  useEffect(() => {
+  if (externalTradingMode && dashboard?.trading_mode && externalTradingMode !== dashboard.trading_mode) {
+    fetchDashboard();
+  }
+  }, [externalTradingMode, dashboard?.trading_mode, fetchDashboard]);
 
   // WebSocket live tick stream (/ws/ticks)
   useEffect(() => {
@@ -208,6 +220,8 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
         body: JSON.stringify({ mode: targetMode }),
       });
       if (!res.ok) throw new Error('Failed to switch trading mode');
+      const data = await res.json();
+      if (onModeChanged && data.trading_mode) onModeChanged(data.trading_mode);
       await fetchDashboard();
     } catch (err) {
       alert(err.message);
@@ -362,20 +376,37 @@ export default function DashboardTab({ apiBase = 'http://localhost:8000/api' }) 
 
         <div className="mode-controls">
           <div className="mode-switch">
-            <button
-              type="button"
-              className={!isLive ? 'active-paper' : ''}
-              onClick={() => handleModeToggle('PAPER')}
-            >
-              PAPER
-            </button>
-            <button
-              type="button"
-              className={isLive ? 'active-live' : ''}
-              onClick={() => handleModeToggle('LIVE')}
-            >
-              LIVE
-            </button>
+            {['PAPER', 'MOCK', 'LIVE'].map((m) => {
+              const isMockLocked =
+                m === 'MOCK' && (!mockStatus?.available || !mockStatus?.enabled);
+              const activeClass =
+                dashboard?.trading_mode === m
+                  ? m === 'PAPER'
+                    ? 'active-paper'
+                    : m === 'MOCK'
+                    ? 'active-mock'
+                    : 'active-live'
+                  : '';
+
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  disabled={isMockLocked}
+                  className={activeClass}
+                  title={
+                    isMockLocked
+                      ? !mockStatus?.available
+                        ? 'Mock Broker container is offline'
+                        : 'Enable Mock API in Mock Lab tab first'
+                      : `Switch to ${m} mode`
+                  }
+                  onClick={() => handleModeToggle(m)}
+                >
+                  {m}
+                </button>
+              );
+            })}
           </div>
           <button
             type="button"

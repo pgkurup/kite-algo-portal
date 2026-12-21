@@ -61,7 +61,6 @@ from scheduler_engine import scheduler_engine
 from alert_service import alert_service
 from risk_engine import check_daily_loss_guardrail, _ensure_ist_daily_rollover
 from fastapi import Response
-from pydantic import BaseModel
 from tick_collector import market_data_storage, tick_collector
 from datetime import datetime, timedelta, timezone
 from oms import (
@@ -73,6 +72,12 @@ from oms import (
     list_positions,
     get_daily_pnl_history,
 )
+import json
+import urllib.request
+import urllib.error
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request, Response
+from config import FRONTEND_URL, MOCK_BROKER_URL, MOCK_BROKER_WS_URL
+
 
 def _boot_live_services():
     """Starts KiteTicker and syncs instruments/reconciler when a valid session exists."""
@@ -110,6 +115,7 @@ async def periodic_risk_watchdog_loop(interval_seconds: int = 2):
         try:
             await asyncio.to_thread(_ensure_ist_daily_rollover, "PAPER")
             await asyncio.to_thread(_ensure_ist_daily_rollover, "LIVE")
+            await asyncio.to_thread(_ensure_ist_daily_rollover, "MOCK")
             await asyncio.to_thread(check_daily_loss_guardrail, True)
         except Exception as exc:
             log_audit_event("RISK_WATCHDOG_ERROR", f"Risk watchdog error: {exc}", severity="ERROR")
@@ -387,8 +393,20 @@ def api_get_mode():
 @app.post("/api/system/mode")
 def api_set_mode(payload: TradingModeRequest):
     try:
+        target_mode = payload.mode.strip().upper()
+        if target_mode == "MOCK":
+            try:
+                with urllib.request.urlopen(f"{MOCK_BROKER_URL}/health", timeout=1.5) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                if not health.get("available") or not health.get("enabled"):
+                    raise ValueError("Mock Broker is offline or disabled in Mock Lab.")
+            except ValueError:
+                raise
+            except Exception:
+                raise ValueError("Mock Broker container is offline. Start it with --profile mock.")
+
         prev_mode = get_trading_mode()
-        mode = set_trading_mode(payload.mode)
+        mode = set_trading_mode(target_mode)
 
         hedger_auto_paused = False
         paused_strategies = []
@@ -410,6 +428,24 @@ def api_set_mode(payload: TradingModeRequest):
                     severity="WARN",
                 )
 
+            # Re-route WebSocket ticker stream cleanly between Mock and Zerodha
+            if mode == "MOCK":
+                with market_data._lock:
+                    existing_tokens = list(market_data.subscribed_tokens)
+                market_data.set_order_update_callback(handle_broker_order_update)
+                market_data.start(
+                    api_key="mock_api_key",
+                    access_token="mock_access_token",
+                    default_tokens=existing_tokens,
+                    ws_root=MOCK_BROKER_WS_URL,
+                )
+                strategy_engine.refresh_subscriptions()
+            elif prev_mode == "MOCK":
+                market_data.stop()
+                try:
+                    _boot_live_services()
+                except Exception:
+                    pass
 
         return {
             "trading_mode": mode,
@@ -418,6 +454,7 @@ def api_set_mode(payload: TradingModeRequest):
         }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
 
 
 
@@ -1034,3 +1071,75 @@ def export_ticks_csv(
 @app.get("/api/pnl/history")
 def api_pnl_history(mode: str | None = None, days: int = 30):
     return {"history": get_daily_pnl_history(mode=mode, days=days)}
+
+# --- Optional Mock Broker Pass-Through Proxy ---
+
+def _sync_mock_get(url: str, timeout: float = 1.5) -> dict:
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _sync_mock_proxy(
+    method: str,
+    url: str,
+    body: bytes | None,
+    content_type: str,
+    timeout: float,
+) -> tuple[int, bytes, str]:
+    req = urllib.request.Request(
+        url=url,
+        data=body if body else None,
+        method=method,
+        headers={"Content-Type": content_type},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read(), resp.headers.get("Content-Type", "application/json")
+    except urllib.error.HTTPError as err:
+        return err.code, err.read(), err.headers.get("Content-Type", "application/json")
+
+
+@app.get("/api/mock/status")
+async def api_mock_status():
+    """Checks if the optional mock-broker container is running and enabled."""
+    try:
+        data = await asyncio.to_thread(_sync_mock_get, f"{MOCK_BROKER_URL}/health", 1.5)
+        if not data.get("enabled") and get_trading_mode() == "MOCK":
+            set_trading_mode("PAPER")
+            market_data.stop()
+        return data
+    except Exception:
+        if get_trading_mode() == "MOCK":
+            set_trading_mode("PAPER")
+            market_data.stop()
+        return {
+            "available": False,
+            "enabled": False,
+            "replay_state": "OFFLINE",
+            "speed": 1.0,
+            "current_replay_time": None,
+        }
+
+
+@app.api_route("/api/mock/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def proxy_mock_broker(subpath: str, request: Request):
+    """Forwards Mock Lab UI commands to the optional mock-broker container."""
+    target_url = f"{MOCK_BROKER_URL}/api/mock/{subpath}"
+    if request.query_params:
+        target_url = f"{target_url}?{request.query_params}"
+    timeout_sec = 30.0 if subpath in ("clone", "spike/apply") else 3.0
+    try:
+        body = await request.body()
+        status_code, content, media_type = await asyncio.to_thread(
+            _sync_mock_proxy,
+            request.method,
+            target_url,
+            body,
+            request.headers.get("content-type", "application/json"),
+            timeout_sec,
+        )
+        return Response(content=content, status_code=status_code, media_type=media_type)
+    except urllib.error.URLError:
+        raise HTTPException(status_code=503, detail="Mock Broker container is offline.")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Mock Broker proxy error: {str(exc)}")

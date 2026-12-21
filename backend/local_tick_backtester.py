@@ -5,12 +5,12 @@ import json
 import math
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from backtester import BacktestRequest, SimulatedBrokerLedger
-from database import db_session, log_audit_event, utc_now
+from backtester import BacktestRequest, SimulatedBrokerLedger, ist_now_iso, to_ist
+from database import db_session, log_audit_event
 from declarative_strategy_engine import (
     OPT_EXCHANGE_MAP,
     TIMEFRAME_SECONDS,
@@ -55,6 +55,7 @@ class LocalTickBacktestEngine:
     - Supports built-in Python strategies and custom Declarative strategies.
     - Exact second-by-second option bid/ask fills, SL/TP & P&L tracking.
     - Explicit post-run memory cleanup and OS heap trimming.
+    - Strictly uses IST (Asia/Kolkata) as the simulation clock.
     """
 
     def __init__(self):
@@ -100,6 +101,7 @@ class LocalTickBacktestEngine:
                         }
                     )
         return results
+
     def _build_strategy_clone(self, strategy_id: str, override_params: dict[str, Any]):
         sid = strategy_id.strip().upper()
         if sid == "EQUITY_TICK_BREAKOUT":
@@ -145,6 +147,7 @@ class LocalTickBacktestEngine:
             if "cooldown_seconds" in strat.params:
                 strat.definition.schedule.cooldown_seconds = int(strat.params["cooldown_seconds"])
 
+        strat._is_backtest = True
         strat.status = "RUNNING"
         return strat
 
@@ -159,12 +162,8 @@ class LocalTickBacktestEngine:
         end_time: str | None = None,
     ) -> tuple[datetime, datetime]:
         if start_time and end_time:
-            s_dt = datetime.fromisoformat(start_time.replace("Z", "+00:00"))
-            e_dt = datetime.fromisoformat(end_time.replace("Z", "+00:00"))
-            if s_dt.tzinfo is None:
-                s_dt = s_dt.replace(tzinfo=IST)
-            if e_dt.tzinfo is None:
-                e_dt = e_dt.replace(tzinfo=IST)
+            s_dt = to_ist(start_time)
+            e_dt = to_ist(end_time)
             return s_dt, e_dt
 
         with pool.connection() as conn:
@@ -182,11 +181,13 @@ class LocalTickBacktestEngine:
                     raise ValueError(
                         f"No recorded local ticks found in TimescaleDB for {symbol} ({role})."
                     )
-                min_avail, max_avail = row[0], row[1]
+                min_avail = to_ist(row[0])
+                max_avail = to_ist(row[1])
 
         lookback = max(1, int(days))
         start_dt = max(min_avail, max_avail - timedelta(days=lookback))
         return start_dt, max_avail
+
     def _load_active_second_bars(
         self,
         pool,
@@ -196,7 +197,7 @@ class LocalTickBacktestEngine:
         start_dt: datetime,
         end_dt: datetime,
     ) -> list[tuple[datetime, str, float, float, float, float, int]]:
-        """Loads active 1-second spot bars as compact tuples to keep heap footprint small."""
+        """Loads active 1-second spot bars as compact tuples in IST to keep heap footprint small."""
         sql = """
             SELECT
                 time_bucket('1 second'::interval, exchange_timestamp) AS bucket,
@@ -222,10 +223,11 @@ class LocalTickBacktestEngine:
                     if not rows:
                         break
                     for bucket_dt, o_px, h_px, l_px, c_px, cnt in rows:
+                        bucket_ist = to_ist(bucket_dt)
                         bars.append(
                             (
-                                bucket_dt,
-                                bucket_dt.astimezone(IST).isoformat(),
+                                bucket_ist,
+                                bucket_ist.isoformat(),
                                 float(o_px),
                                 float(h_px),
                                 float(l_px),
@@ -243,7 +245,7 @@ class LocalTickBacktestEngine:
     ) -> dict[int, dict[str, Any]]:
         """
         Loads exact raw CE/PE ticks (preserving sub-second quotes and SL/TP triggers)
-        into compact parallel primitive lists instead of millions of Python dicts.
+        into compact parallel primitive lists in IST instead of millions of Python dicts.
         """
         sql = """
             SELECT
@@ -298,12 +300,13 @@ class LocalTickBacktestEngine:
                             }
                             contracts[tok_int] = entry
 
-                        entry["timestamps"].append(exch_ts)
+                        entry["timestamps"].append(to_ist(exch_ts))
                         entry["has_trade"].append(bool(has_trade))
                         entry["ltps"].append(float(ltp))
                         entry["bids"].append(float(bid) if bid and float(bid) > 0 else 0.0)
                         entry["asks"].append(float(ask) if ask and float(ask) > 0 else 0.0)
         return contracts
+
     @staticmethod
     def _lookup_option_asof(
         contract: dict[str, Any], target_dt: datetime
@@ -447,10 +450,9 @@ class LocalTickBacktestEngine:
                     end_dt=end_dt,
                 )
                 if not bars:
-
                     raise ValueError(
                         f"No active 1-second tick bars found for {symbol} between "
-                        f"{start_dt.astimezone(IST).isoformat()} and {end_dt.astimezone(IST).isoformat()}."
+                        f"{start_dt.isoformat()} and {end_dt.isoformat()}."
                     )
 
                 needs_options = sid == "NIFTY_1M_MOMENTUM_OPT" or is_declarative
@@ -522,7 +524,6 @@ class LocalTickBacktestEngine:
 
                 if is_declarative:
                     strat._spot_token = spot_token
-                    strat._is_backtest = True
                     strat._candles = {tf: [] for tf in TIMEFRAME_SECONDS}
                     strat._current_buckets = {}
                     strat._prev_rule_vals = {}
@@ -531,6 +532,7 @@ class LocalTickBacktestEngine:
                     strat._entries_today = 0
                     strat._entry_date = None
                     strat._last_exit_ts = 0.0
+
                     def _sim_resolve_leg_contract(leg: LegSpec, spot: float) -> dict:
                         opt_exch = OPT_EXCHANGE_MAP.get(strat.definition.underlying, "NFO")
                         candidates: list[dict] = []
@@ -545,7 +547,7 @@ class LocalTickBacktestEngine:
 
                         if not candidates:
                             raise ValueError(
-                                f"No recorded {leg.option_type} ticks available at {current_bucket_dt.astimezone(IST).isoformat()}."
+                                f"No recorded {leg.option_type} ticks available at {current_bucket_dt.isoformat()}."
                             )
 
                         strikes = sorted({float(c["strike"]) for c in candidates if float(c["strike"]) > 0})
@@ -635,11 +637,12 @@ class LocalTickBacktestEngine:
                             return min(candidates, key=lambda c: abs(float(c["strike"]) - spot))
 
                         strat._pick_atm_option = _pick_recorded_option
-                # [minute_key, open, high, low, close, last_ts, last_bucket_end_dt, volume]
+
+                # [minute_key_ist, open, high, low, close, last_ts, last_bucket_end_dt, volume]
                 minute_bucket: list[Any] | None = None
 
                 for bucket_dt, ts, o_px, h_px, l_px, c_px, vol in bars:
-                    minute_key = bucket_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M")
+                    minute_key = bucket_dt.strftime("%Y-%m-%dT%H:%M%z")
 
                     if minute_bucket is not None and minute_bucket[0] != minute_key:
                         current_bucket_dt = minute_bucket[6]
@@ -736,6 +739,7 @@ class LocalTickBacktestEngine:
                         minute_bucket[7] += vol
 
                     ledger.record_equity(ts, spot_reference=c_px)
+
                 if bars:
                     last_bucket_dt, last_ts, _, _, _, last_close, _ = bars[-1]
                     current_bucket_dt = last_bucket_dt + bar_step
@@ -758,7 +762,7 @@ class LocalTickBacktestEngine:
                     bar_seconds=1,
                 )
                 run_id = f"BT-{uuid.uuid4().hex[:10].upper()}"
-                created_at = utc_now()
+                created_at = ist_now_iso()
                 data_source = "local_ticks"
 
                 curve = ledger.equity_curve

@@ -1,7 +1,7 @@
 import json
 import threading
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any
 from database import db_session, log_audit_event, utc_now
 from instrument_master import lookup_instrument, get_option_expiries, get_option_chain
@@ -9,6 +9,8 @@ from market_data import market_data
 from oms import OrderRequest, place_order, get_trading_mode
 from risk_engine import get_risk_limits
 from alert_service import alert_service
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
 class BaseStrategy(ABC):
@@ -32,6 +34,18 @@ class BaseStrategy(ABC):
         self.signals_emitted: int = 0
         self.last_signal_at: str | None = None
         self._candle_buckets: dict[int, dict] = {}
+
+    @staticmethod
+    def _to_ist(raw_ts: Any) -> datetime:
+        if isinstance(raw_ts, datetime):
+            return raw_ts.astimezone(IST) if raw_ts.tzinfo else raw_ts.replace(tzinfo=IST)
+        if raw_ts:
+            try:
+                dt = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                return dt.astimezone(IST) if dt.tzinfo else dt.replace(tzinfo=IST)
+            except ValueError:
+                pass
+        return datetime.now(IST)
 
     @abstractmethod
     def get_subscriptions(self) -> list[int]:
@@ -67,8 +81,9 @@ class BaseStrategy(ABC):
         if ltp <= 0:
             return
 
-        now = datetime.now(timezone.utc)
-        minute_key = now.strftime("%Y-%m-%dT%H:%M")
+        raw_ts = tick.get("exchange_timestamp") or tick.get("timestamp")
+        now = self._to_ist(raw_ts)
+        minute_key = now.strftime("%Y-%m-%dT%H:%M%z")
         bucket = self._candle_buckets.get(token)
 
         if bucket is None:
@@ -309,6 +324,7 @@ class NiftyCandleMomentumOptions(BaseStrategy):
             self._open_qty = 0
             self._candles_held = 0
             self._cooldown_remaining = 0
+            self._candle_buckets.clear()
 
     def _pick_atm_option(self, spot: float, option_type: str) -> dict | None:
         expiries = get_option_expiries("NIFTY")
@@ -322,15 +338,8 @@ class NiftyCandleMomentumOptions(BaseStrategy):
 
     def _is_within_market_window(self, ts_str: str | None = None) -> bool:
         try:
-            if ts_str:
-                dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                else:
-                    dt = dt.astimezone(timezone.utc)
-            else:
-                dt = datetime.now(timezone.utc)
-            ist_minutes = ((dt.hour * 60 + dt.minute) + 330) % 1440
+            dt = self._to_ist(ts_str)
+            ist_minutes = dt.hour * 60 + dt.minute
 
             # Stop opening new trades at or after auto_exit_time (capped at 15:00 IST = 900)
             end_minutes = 900
@@ -352,16 +361,8 @@ class NiftyCandleMomentumOptions(BaseStrategy):
             hh, mm = map(int, exit_str.split(":")[:2])
             target_ist_mins = hh * 60 + mm
 
-            if isinstance(ts_val, datetime):
-                dt = ts_val if ts_val.tzinfo else ts_val.replace(tzinfo=timezone.utc)
-                dt = dt.astimezone(timezone.utc)
-            elif ts_val:
-                dt = datetime.fromisoformat(str(ts_val).replace("Z", "+00:00"))
-                dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-            else:
-                dt = datetime.now(timezone.utc)
-
-            ist_minutes = ((dt.hour * 60 + dt.minute) + 330) % 1440
+            dt = self._to_ist(ts_val)
+            ist_minutes = dt.hour * 60 + dt.minute
             return ist_minutes >= target_ist_mins
         except Exception:
             return False
@@ -462,20 +463,24 @@ class NiftyCandleMomentumOptions(BaseStrategy):
                 return
 
             if self._cooldown_remaining > 0:
+                log_audit_event("STRATEGY_DEBUG", f"[{self.strategy_id}] Skip: cooldown={self._cooldown_remaining}")
                 self._cooldown_remaining -= 1
                 return
 
             if not self._is_within_market_window(candle.get("minute")):
+                log_audit_event("STRATEGY_DEBUG", f"[{self.strategy_id}] Skip: outside market window (minute={candle.get('minute')})")
                 return
 
             body = float(candle["close"]) - float(candle["open"])
             min_pts = float(self.params.get("min_candle_pts", 18.0))
             if abs(body) < min_pts:
+                log_audit_event("STRATEGY_DEBUG", f"[{self.strategy_id}] Skip: body={body:+.2f} < min={min_pts} (O={candle['open']} C={candle['close']})")
                 return
 
             opt_type = "CE" if body > 0 else "PE"
             contract = self._pick_atm_option(float(candle["close"]), opt_type)
             if not contract:
+                log_audit_event("STRATEGY_DEBUG", f"[{self.strategy_id}] Skip: no ATM {opt_type} option found for spot={candle['close']}")
                 return
 
             product = str(self.params.get("product", "MIS")).upper()

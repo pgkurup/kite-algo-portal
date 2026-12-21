@@ -7,6 +7,82 @@ from typing import Callable
 from fastapi import WebSocket
 from kiteconnect import KiteTicker
 from database import log_audit_event
+import websockets.sync.client as ws_sync
+from config import MOCK_BROKER_WS_URL
+
+
+class _MockJsonTicker:
+    """Lightweight JSON WebSocket client matching KiteTicker's interface for Mock Broker."""
+    MODE_FULL = "full"
+
+    def __init__(self, api_key: str, access_token: str, root: str):
+        self.root = root
+        self._ws = None
+        self._stop_event = threading.Event()
+        self.on_connect = None
+        self.on_ticks = None
+        self.on_close = None
+        self.on_error = None
+        self.on_order_update = None
+
+    def _run(self):
+        try:
+            with ws_sync.connect(self.root) as conn:
+                self._ws = conn
+                if self.on_connect:
+                    self.on_connect(self, {"status": "mock_connected"})
+                for message in conn:
+                    if self._stop_event.is_set():
+                        break
+                    try:
+                        payload = json.loads(message)
+                        if isinstance(payload, list) and self.on_ticks:
+                            self.on_ticks(self, payload)
+                        elif isinstance(payload, dict) and payload.get("type") == "order" and self.on_order_update:
+                            self.on_order_update(self, payload.get("data", {}))
+                    except Exception:
+                        pass
+            if self.on_close:
+                self.on_close(self, 1000, "closed")
+        except Exception as err:
+            if self.on_error:
+                self.on_error(self, 1006, str(err))
+            if self.on_close:
+                self.on_close(self, 1006, str(err))
+        finally:
+            self._ws = None
+
+    def connect(self, threaded: bool = True):
+        self._stop_event.clear()
+        if threaded:
+            threading.Thread(target=self._run, daemon=True, name="mock-ws-ticker").start()
+        else:
+            self._run()
+
+    def subscribe(self, tokens: list[int]):
+        if self._ws:
+            try:
+                self._ws.send(json.dumps({"a": "subscribe", "v": tokens}))
+            except Exception:
+                pass
+
+    def unsubscribe(self, tokens: list[int]):
+        if self._ws:
+            try:
+                self._ws.send(json.dumps({"a": "unsubscribe", "v": tokens}))
+            except Exception:
+                pass
+
+    def set_mode(self, mode: str, tokens: list[int]):
+        pass
+
+    def close(self):
+        self._stop_event.set()
+        if self._ws:
+            try:
+                self._ws.close()
+            except Exception:
+                pass
 
 
 class MarketDataManager:
@@ -60,13 +136,22 @@ class MarketDataManager:
                         severity="ERROR",
                     )
 
-    def start(self, api_key: str, access_token: str, default_tokens: list[int] | None = None):
+    def start(
+        self,
+        api_key: str,
+        access_token: str,
+        default_tokens: list[int] | None = None,
+        ws_root: str | None = None,
+    ):
         self.stop()
         if default_tokens:
             with self._lock:
                 self.subscribed_tokens.update(int(t) for t in default_tokens)
 
-        kws = KiteTicker(api_key, access_token)
+        if ws_root:
+            kws = _MockJsonTicker(api_key, access_token, root=ws_root)
+        else:
+            kws = KiteTicker(api_key, access_token)
 
         def on_connect(ws, response):
             self.connected = True
@@ -90,14 +175,40 @@ class MarketDataManager:
                     best_bid = buy_depth[0]["price"] if buy_depth else tick.get("last_price", 0.0)
                     best_ask = sell_depth[0]["price"] if sell_depth else tick.get("last_price", 0.0)
 
+                    raw_ex_ts = tick.get("exchange_timestamp")
+                    if hasattr(raw_ex_ts, "isoformat"):
+                        ex_ts = raw_ex_ts.isoformat()
+                    elif raw_ex_ts:
+                        ex_ts = str(raw_ex_ts)
+                    else:
+                        ex_ts = None
+
+                    raw_ltt = tick.get("last_trade_time") or tick.get("timestamp")
+                    if hasattr(raw_ltt, "isoformat"):
+                        ltt_ts = raw_ltt.isoformat()
+                    elif raw_ltt:
+                        ltt_ts = str(raw_ltt)
+                    else:
+                        ltt_ts = ex_ts
+
+                    ltp = float(tick.get("last_price") or 0.0)
+                    ohlc = tick.get("ohlc") or {}
+                    prev_close = float(ohlc.get("close") or 0.0)
+                    change_pct = float(tick.get("change") or 0.0)
+                    if change_pct == 0.0 and prev_close > 0 and ltp > 0:
+                        change_pct = round(((ltp - prev_close) / prev_close) * 100.0, 2)
+
                     entry = {
                         "instrument_token": token,
-                        "ltp": float(tick.get("last_price") or 0.0),
+                        "ltp": ltp,
                         "bid": float(best_bid or 0.0),
                         "ask": float(best_ask or 0.0),
                         "volume": int(tick.get("volume_traded") or 0),
                         "oi": int(tick.get("oi") or 0),
-                        "change": float(tick.get("change") or 0.0),
+                        "change": change_pct,
+                        "ohlc": ohlc,
+                        "exchange_timestamp": ex_ts,
+                        "timestamp": ltt_ts,
                         "updated_at": now_iso,
                     }
                     self.latest_ticks[token] = entry

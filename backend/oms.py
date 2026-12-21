@@ -61,8 +61,8 @@ def get_trading_mode() -> str:
 
 def set_trading_mode(mode: str) -> str:
     clean = mode.strip().upper()
-    if clean not in ("PAPER", "LIVE"):
-        raise ValueError("Trading mode must be PAPER or LIVE.")
+    if clean not in ("PAPER", "MOCK", "LIVE"):
+        raise ValueError("Trading mode must be PAPER, MOCK, or LIVE.")
     with db_session() as conn:
         conn.execute(
             """
@@ -238,11 +238,12 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
                 req.quantity,
                 req.price,
                 req.trigger_price,
-                f"tag:{kite_tag}" if mode == "LIVE" else "",
+                f"tag:{kite_tag}" if mode in ("LIVE", "MOCK") else "",
                 now,
                 now,
             ),
         )
+        
 
     # Execute in PAPER or LIVE mode
     if mode == "PAPER":
@@ -345,13 +346,13 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
             ).fetchone()
 
         log_audit_event(
-            "ORDER_LIVE_SENT",
-            f"LIVE {tx_type} {req.quantity} {symbol} -> broker_order_id={broker_order_id}",
+            f"ORDER_{mode}_SENT",
+            f"{mode} {tx_type} {req.quantity} {symbol} -> broker_order_id={broker_order_id}",
             severity="WARN",
         )
         alert_service.notify_async(
             event_type="ORDER_EXECUTED",
-            title=f"[LIVE] {tx_type} {symbol} Sent",
+            title=f"[{mode}] {tx_type} {symbol} Sent",
             message=(
                 f"Strategy: {req.strategy_id}\n"
                 f"Action: {tx_type} {req.quantity} x {symbol} ({product})\n"
@@ -361,6 +362,7 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
             severity="WARN",
         )
         return dict(row)
+
     except Exception as exc:
         err_str = str(exc)
         is_network_ambiguous = (
@@ -381,12 +383,12 @@ def place_order(req: OrderRequest, bypass_risk: bool = False) -> dict:
             )
         log_audit_event(
             "ORDER_SUBMIT_UNCERTAIN" if is_network_ambiguous else "ORDER_REJECTED",
-            f"LIVE order {'timeout/uncertain' if is_network_ambiguous else 'failed'}: {exc}",
+            f"{mode} order {'timeout/uncertain' if is_network_ambiguous else 'failed'}: {exc}",
             severity="ERROR",
         )
         alert_service.notify_async(
             event_type="ORDER_EXECUTED",
-            title=f"[LIVE] {tx_type} {symbol} {'UNCERTAIN' if is_network_ambiguous else 'FAILED'}",
+            title=f"[{mode}] {tx_type} {symbol} {'UNCERTAIN' if is_network_ambiguous else 'FAILED'}",
             message=f"Strategy: {req.strategy_id}\nReason: {exc}",
             severity="ERROR",
         )

@@ -6,6 +6,7 @@ import AutoHedgerTab from './AutoHedgerTab.jsx';
 import BacktestRecoveryTab from './BacktestRecoveryTab.jsx';
 import OpsControlTab from './OpsControlTab.jsx';
 import TickCollectorTab from './TickCollectorTab.jsx';
+import MockBrokerTab from './MockBrokerTab.jsx';
 import LogsTab from './LogsTab.jsx';
 
 const API_BASE = import.meta.env.VITE_API_BASE || '/api';
@@ -32,6 +33,56 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [profile, setProfile] = useState(null);
 
+  const [tradingMode, setTradingMode] = useState('PAPER');
+  const [mockStatus, setMockStatus] = useState({
+    available: false,
+    enabled: false,
+    replay_state: 'OFFLINE',
+    speed: 1,
+    current_replay_time: null,
+  });
+
+  const fetchMockStatus = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/mock/status`);
+      if (res.ok) {
+        const data = await res.json();
+        setMockStatus(data);
+      }
+    } catch {
+      setMockStatus((prev) => ({
+        ...prev,
+        available: false,
+        enabled: false,
+        replay_state: 'OFFLINE',
+      }));
+    }
+  };
+
+  const handleGlobalModeSwitch = async (nextMode) => {
+    if (tradingMode === nextMode) return;
+    if (nextMode === 'LIVE') {
+      const confirmed = window.confirm(
+        'WARNING: Switching to LIVE mode will route real-money orders to Zerodha Kite.\n\nAre you sure you want to enable LIVE trading?'
+      );
+      if (!confirmed) return;
+    }
+
+    setError('');
+    try {
+      const res = await fetch(`${API_BASE}/system/mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: nextMode }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Mode switch failed');
+      setTradingMode(data.trading_mode);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const callbackError = params.get('error');
@@ -49,6 +100,7 @@ export default function App() {
         if (data.has_auto_creds) setTwofaMode('secret');
         if (data.api_key) setApiKey(data.api_key);
         if (data.user_id) setUserId(data.user_id);
+        if (data.trading_mode) setTradingMode(data.trading_mode);
         if (data.authenticated) setIsAuthenticated(true);
       })
       .catch(() => {})
@@ -67,6 +119,21 @@ export default function App() {
         setError(err.message);
         setIsAuthenticated(false);
       });
+  }, [isAuthenticated]);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    fetchMockStatus();
+    const timer = setInterval(() => {
+      fetchMockStatus();
+      fetch(`${API_BASE}/system/mode`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d?.trading_mode) setTradingMode(d.trading_mode);
+        })
+        .catch(() => {});
+    }, 5000);
+    return () => clearInterval(timer);
   }, [isAuthenticated]);
 
   const handleAutoLogin = async (e) => {
@@ -271,10 +338,45 @@ export default function App() {
     <div className="dashboard">
       <header className="topbar">
         <h2>Algo Trading Portal</h2>
-        <button className="btn-logout" onClick={handleLogout}>
-          Reset Session
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+          <div className="mode-switch">
+            {['PAPER', 'MOCK', 'LIVE'].map((m) => {
+              const isMockLocked = m === 'MOCK' && (!mockStatus.available || !mockStatus.enabled);
+              const activeClass =
+                tradingMode === m
+                  ? m === 'PAPER'
+                    ? 'active-paper'
+                    : m === 'MOCK'
+                    ? 'active-mock'
+                    : 'active-live'
+                  : '';
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  disabled={isMockLocked}
+                  className={activeClass}
+                  title={
+                    isMockLocked
+                      ? !mockStatus.available
+                        ? 'Mock Broker container is offline'
+                        : 'Enable Mock API in Mock Lab tab first'
+                      : `Switch to ${m} mode`
+                  }
+                  onClick={() => handleGlobalModeSwitch(m)}
+                >
+                  {m}
+                </button>
+              );
+            })}
+          </div>
+          <button className="btn-logout" onClick={handleLogout}>
+            Reset Session
+          </button>
+        </div>
       </header>
+
+      {error && <div className="error-banner">{error}</div>}
 
       <nav className="tabs">
         <button
@@ -302,36 +404,43 @@ export default function App() {
           Backtest &amp; Recovery
         </button>
         <button
-           className={`tab-btn ${activeTab === 'dashboard' ? 'active' : ''}`}
-           onClick={() => setActiveTab('dashboard')}
+          className={`tab-btn ${activeTab === 'dashboard' ? 'active' : ''}`}
+          onClick={() => setActiveTab('dashboard')}
         >
-           Dashboard
+          Dashboard
         </button>
         <button
-           className={`tab-btn ${activeTab === 'signals' ? 'active' : ''}`}
-           onClick={() => setActiveTab('signals')}
+          className={`tab-btn ${activeTab === 'signals' ? 'active' : ''}`}
+          onClick={() => setActiveTab('signals')}
         >
-           Signals
+          Signals
         </button>
         <button
           className={`tab-btn ${activeTab === 'ops' ? 'active' : ''}`}
           onClick={() => setActiveTab('ops')}
         >
-           Ops &amp; Alerts
+          Ops &amp; Alerts
         </button>
-       <button
+        <button
           className={`tab-btn ${activeTab === 'ticks' ? 'active' : ''}`}
           onClick={() => setActiveTab('ticks')}
         >
-           Tick Recorder
-      </button>
-      <button
+          Tick Recorder
+        </button>
+        <button
+          className={`tab-btn ${activeTab === 'mock' ? 'active' : ''}`}
+          onClick={() => setActiveTab('mock')}
+        >
+          Mock Lab
+        </button>
+        <button
           className={`tab-btn ${activeTab === 'logs' ? 'active' : ''}`}
           onClick={() => setActiveTab('logs')}
         >
           Logs
-      </button>
+        </button>
       </nav>
+
       {activeTab === 'user' && (
         <section className="panel">
           <h3>Account Profile</h3>
@@ -378,12 +487,21 @@ export default function App() {
       )}
 
       {activeTab === 'strategies' && <StrategiesTab apiBase={API_BASE} />}
-      {activeTab === 'hedger' && <AutoHedgerTab apiBase={API_BASE} />}
+      {activeTab === 'hedger' && (  <AutoHedgerTab    apiBase={API_BASE}    mockStatus={mockStatus}  />)}
       {activeTab === 'backtest' && <BacktestRecoveryTab apiBase={API_BASE} />}
-      {activeTab === 'dashboard' && <DashboardTab apiBase={API_BASE} />}
+      {activeTab === 'dashboard' && (  <DashboardTab    apiBase={API_BASE}    mockStatus={mockStatus}    externalTradingMode={tradingMode}    onModeChanged={(newMode) => setTradingMode(newMode)}  />)}
       {activeTab === 'signals' && <SignalsTab apiBase={API_BASE} />}
       {activeTab === 'ops' && <OpsControlTab apiBase={API_BASE} />}
       {activeTab === 'ticks' && <TickCollectorTab apiBase={API_BASE} />}
+      {activeTab === 'mock' && (
+        <MockBrokerTab
+          apiBase={API_BASE}
+          mockStatus={mockStatus}
+          tradingMode={tradingMode}
+          onSwitchToMock={() => handleGlobalModeSwitch('MOCK')}
+          onRefreshStatus={fetchMockStatus}
+        />
+      )}
       {activeTab === 'logs' && <LogsTab apiBase={API_BASE} />}
 
     </div>
