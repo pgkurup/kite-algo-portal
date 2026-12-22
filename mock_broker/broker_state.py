@@ -63,6 +63,21 @@ class MockBrokerState:
         token = int(tick["instrument_token"])
         self.latest_ticks[token] = tick
 
+        ltp = _safe_float(tick.get("last_price") or tick.get("ltp"), 0.0)
+        if ltp <= 0:
+            return
+
+        for pos in self.positions.values():
+            if pos["quantity"] != 0 and (
+                pos["instrument_token"] == token
+                or pos["tradingsymbol"] == tick.get("trading_symbol")
+            ):
+                pos["last_price"] = round(ltp, 2)
+                pos["pnl"] = round((pos["sell_value"] - pos["buy_value"]) + (pos["quantity"] * ltp), 2)
+                pos["m2m"] = pos["pnl"]
+                pos["unrealised"] = round(pos["pnl"] - pos["realised"], 2)
+
+
     def get_execution_price(self, tradingsymbol: str, transaction_type: str, fallback_price: float = 0.0) -> float:
         # Match symbol in latest_ticks
         matched_tick = None

@@ -98,67 +98,90 @@ class WebSocketManager:
 
 
 async def run_tick_replay(db_dsn: str, ws_manager: WebSocketManager, state):
-    """Streams mock_market_ticks in 2000-row chunks paced by exchange_timestamp deltas."""
+    """Streams mock_market_ticks via small keyset-paginated queries so mid-replay spikes apply live."""
     state.stop_flag = False
     state.replay_state = "RUNNING"
     state.play_event.set()
 
     prev_ts = None
+    last_ts = None
+    last_token = -1
     batch: List[Dict[str, Any]] = []
 
     try:
-        async with await psycopg.AsyncConnection.connect(db_dsn, row_factory=dict_row) as conn:
-            async with conn.cursor(name="mock_replay_cursor") as cur:
-                await cur.execute(
-                    """
-                    SELECT * FROM mock_market_ticks
-                    ORDER BY exchange_timestamp ASC, instrument_token ASC;
-                    """
-                )
+        async with await psycopg.AsyncConnection.connect(
+            db_dsn, row_factory=dict_row, autocommit=True
+        ) as conn:
+            while not state.stop_flag:
+                await state.play_event.wait()
+                if state.stop_flag:
+                    break
 
-                while not state.stop_flag:
-                    rows = await cur.fetchmany(2000)
-                    if not rows:
+                if last_ts is None:
+                    rows = await (
+                        await conn.execute(
+                            """
+                            SELECT * FROM mock_market_ticks
+                            ORDER BY exchange_timestamp ASC, instrument_token ASC
+                            LIMIT 50;
+                            """
+                        )
+                    ).fetchall()
+                else:
+                    rows = await (
+                        await conn.execute(
+                            """
+                            SELECT * FROM mock_market_ticks
+                            WHERE (exchange_timestamp, instrument_token) > (%s, %s)
+                            ORDER BY exchange_timestamp ASC, instrument_token ASC
+                            LIMIT 50;
+                            """,
+                            (last_ts, last_token),
+                        )
+                    ).fetchall()
+
+                if not rows:
+                    break
+
+                for row in rows:
+                    if state.stop_flag:
                         break
 
-                    for row in rows:
-                        if state.stop_flag:
-                            break
-
-                        await state.play_event.wait()
-                        state.update_tick_cache(row)
-                        curr_ts = row["exchange_timestamp"]
-
-                        if not batch or batch[0]["exchange_timestamp"] == curr_ts:
-                            batch.append(row)
-                            continue
-
-                        # Emit accumulated batch for prev_ts -> curr_ts transition
-                        t0 = time.monotonic()
-                        if prev_ts is not None:
-                            raw_delta = (curr_ts - prev_ts).total_seconds()
-                            if state.skip_gaps and raw_delta > 5.0:
-                                raw_delta = 0.2
-                            target_sleep = max(0.0, raw_delta / max(0.1, state.speed))
-                            if target_sleep > 0:
-                                await asyncio.sleep(target_sleep)
-
-                        state.current_replay_time = batch[0]["exchange_timestamp"]
-                        await ws_manager.broadcast_tick_batch(batch)
-
-                        prev_ts = batch[0]["exchange_timestamp"]
-                        batch = [row]
-
-                        # Yield control briefly so REST requests stay snappy
-                        if time.monotonic() - t0 > 0.05:
-                            await asyncio.sleep(0)
-
-                # Flush final batch
-                if batch and not state.stop_flag:
                     await state.play_event.wait()
+                    last_ts = row["exchange_timestamp"]
+                    last_token = int(row["instrument_token"])
+
+                    state.update_tick_cache(row)
+                    curr_ts = row["exchange_timestamp"]
+
+                    if not batch or batch[0]["exchange_timestamp"] == curr_ts:
+                        batch.append(row)
+                        continue
+
+                    t0 = time.monotonic()
+                    if prev_ts is not None:
+                        raw_delta = (curr_ts - prev_ts).total_seconds()
+                        if state.skip_gaps and raw_delta > 5.0:
+                            raw_delta = 0.2
+                        target_sleep = max(0.0, raw_delta / max(0.1, state.speed))
+                        if target_sleep > 0:
+                            await asyncio.sleep(target_sleep)
+
                     state.current_replay_time = batch[0]["exchange_timestamp"]
                     await ws_manager.broadcast_tick_batch(batch)
+
+                    prev_ts = batch[0]["exchange_timestamp"]
+                    batch = [row]
+
+                    if time.monotonic() - t0 > 0.05:
+                        await asyncio.sleep(0)
+
+            if batch and not state.stop_flag:
+                await state.play_event.wait()
+                state.current_replay_time = batch[0]["exchange_timestamp"]
+                await ws_manager.broadcast_tick_batch(batch)
 
     finally:
         state.replay_state = "STOPPED"
         state.play_event.clear()
+
